@@ -12,7 +12,7 @@ void h4setup(){
   // build has little headroom and H4AsyncTCP refuses connections when free heap
   // drops below H4AT_HEAP_THROTTLE_LO + _heap_alloc.
   Serial.printf("Free heap at setup: %u bytes (largest block %u)\n",
-                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxFreeBlockSize());
+                (unsigned)heap_free_now(), (unsigned)heap_max_block_now());
 
   // Bind each sensor object to its multiplexer channel, build the channel union,
   // and size calibration storage. Must run before any sensor use / header build.
@@ -92,7 +92,9 @@ void h4setup(){
 				});
 #endif
 
-  Serial.println("Starting v"WS_VERSION);
+  Serial.println("Starting v" WS_VERSION);   // space required: C++11 would
+                                             // otherwise read "v"WS_VERSION as a
+                                             // user-defined literal suffix
   boot_ms = millis();
 #if defined(ARDUINO_ARCH_ESP8266)
   boot_id = ESP.getChipId() ^ micros();
@@ -136,7 +138,8 @@ void h4setup(){
   // SPI devices
 #if USE_MICROSD
 Serial.print(F("- MicroSD:                  "));
-  if(! sd.init()){
+  dl_spi_begin();               // COSIME names its SPI pins; the 8266 uses defaults
+  if(! sd.init(DL_PIN_SD_CS)){
     Serial.println(F("Failed (SD card missing)"));
   } else {
     Serial.println(F("Success"));
@@ -155,14 +158,22 @@ Serial.print(F("- MicroSD:                  "));
   // Analogue devices
 #if USE_BATTERY
   Serial.print(F("- Battery:                  "));
+  dl_adc_begin();               // 11 dB attenuation on COSIME: 4.2 V cell = 2.1 V at the pin
+  dl_ext_power_begin();         // charger power-good input, COSIME only
+  bat.configure(DL_PIN_BATT, DL_BATT_DIVIDER, DL_BATT_ABSENT_MV);
   Serial.println(bat.init() ? F("Success") : F("Failed (Battery not detected)"));
 #endif
 
   // A slave left mid-transaction by a previous reset holds the bus down and stays
   // that way across reboots, because the ESP resets but its sensors do not. Clear
   // it before probing anything, so this recovers by itself rather than needing
+  //
+  // The mux address pins must be driven BEFORE the first bus access: on COSIME the
+  // TCA9548A address is GPIO-selected, so probing 0x70 before setting them is
+  // probing an address we have not chosen yet.
+  dl_mux_address_begin();
   // somebody to walk to the logger and pull the power.
-  Wire.begin();
+  dl_wire_begin();
   i2c_bus_ok = dl_i2c_bus_reset();
   Serial.print(F("- I2C bus:                  "));
   Serial.println(i2c_bus_ok
@@ -181,10 +192,18 @@ Serial.print(F("- MicroSD:                  "));
   }
 #endif
 
+  // The Qwiic GPS ground is switched by a low-side FET on COSIME (PWR_SW1), so the
+  // GPS is electrically dead until this is asserted - which is exactly why the
+  // first COSIME boot logged "XA1110 GPS: Failed". No-op on the 8266.
+  dl_gps_power(true);
+  delay(50);                    // let the rail settle before probing
 #if USE_GPS
   Serial.print(F("  - XA1110 GPS:             "));
+  gps_present = i2c_bus_ok && gps.init();
   Serial.println(!i2c_bus_ok ? F("Skipped (bus stuck)")
-                             : gps.init() ? F("Success") : F("Failed"));
+                            : gps_present ? F("Success") : F("Failed (not fitted?)"));
+  // Nothing there: drop its supply again rather than power an empty connector.
+  if (!gps_present) dl_gps_power(false);
   dl_i2c_apply_limits();   // SparkFun_I2C_GPS calls Wire.begin(): resets the limit
 #endif
 
@@ -270,19 +289,42 @@ Serial.print(F("- MicroSD:                  "));
   // This build runs close to the heap floor; H4AsyncTCP stops accepting
   // connections below ~13 KB. Worth seeing on every boot report.
   Serial.printf("Free heap: %u bytes (largest block %u)\n",
-                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxFreeBlockSize());
+                (unsigned)heap_free_now(), (unsigned)heap_max_block_now());
 
   build_data_header();
 
 #if USE_GPS
   // Drain the GPS FIFO in bounded slices. This keeps Wi-Fi, the web UI and the
   // sensor sampler responsive even when the GPS delivers a burst of NMEA data.
-  gps_poll_timer = h4.every(GPS_POLL_INTERVAL_MS, [](){
-    if (gps_quarantine_active) return;
-    uint32_t chars = gps.update_values(GPS_SLICE_MAX_MS, GPS_SLICE_MAX_CHARS);
-    gps_chars_since_sample += chars;
-    if (gps.pollTimedOut()) gps_poll_timeout_count++;
-  });
+  // Only poll a GPS that answered. Otherwise re-probe slowly instead: a unit whose
+  // GPS is slow to power up, or plugged in later, still gets found, without paying
+  // an absent-device I2C timeout four times a second in the meantime.
+  auto gps_start_polling = [](){
+    if (gps_poll_timer) return;
+    gps_poll_timer = h4.every(GPS_POLL_INTERVAL_MS, [](){
+      if (gps_quarantine_active) return;
+      uint32_t chars = gps.update_values(GPS_SLICE_MAX_MS, GPS_SLICE_MAX_CHARS);
+      gps_chars_since_sample += chars;
+      if (gps.pollTimedOut()) gps_poll_timeout_count++;
+    });
+  };
+
+  if (gps_present) {
+    gps_start_polling();
+  } else {
+    gps_probe_timer = h4.every(GPS_REPROBE_MS, [gps_start_polling](){
+      dl_gps_power(true);
+      delay(50);
+      if (gps.init()) {
+        gps_present = true;
+        dl_notify("GPS appeared - starting polling");
+        if (gps_probe_timer) { h4.cancel(gps_probe_timer); gps_probe_timer = nullptr; }
+        gps_start_polling();
+      } else {
+        dl_gps_power(false);
+      }
+    });
+  }
 #endif
 
   // --- TEMPORARY: access-point heartbeat -----------------------------------
@@ -307,8 +349,8 @@ Serial.print(F("- MicroSD:                  "));
     // constant in a diagnostic is worse than no diagnostic.
     const uint32_t need_heap  = H4AT_HEAP_THROTTLE_LO + 1600; // + _heap_alloc
     const uint32_t need_block = H4AT_HEAP_THROTTLE_LO;        // + _block_alloc(0)
-    uint32_t heap  = ESP.getFreeHeap();
-    uint32_t block = ESP.getMaxFreeBlockSize();
+    uint32_t heap  = heap_free_now();
+    uint32_t block = heap_max_block_now();
     // q and mbx are the two things that can grow without bound and take the heap
     // with them. q is H4's task queue - every h4.once()/h4.every() is an entry,
     // and the OOM backtraces point straight at H4::add(), so a queue that climbs

@@ -286,10 +286,22 @@ function renderStatus(s) {
   }
 
   if (s.bat) {
-    out.push(card('Battery', [
+    var power = [
       ['Charge', fmt(s.bat.pc, 0, '%')],
       ['Voltage', fmt(s.bat.mv, 0, 'mV')]
-    ]));
+    ];
+    /* External supply, from the charger's power-good pin. Only "connected" is a
+       positive detection: the pin is open-drain and pulled low by the charger, so
+       not-low means either no external supply or nothing wired to the pin, which
+       the firmware cannot tell apart. That arrives as null and renders '—', not
+       "none", because "none" would be a claim the hardware cannot support. Boards
+       with no such input omit the key entirely and get no row. Without this line an
+       empty battery reading is ambiguous - no cell fitted, or a cell being held up
+       by the charger. */
+    if ('pwr' in s) {
+      power.push(['External power', s.pwr === 1 ? 'connected' : '—']);
+    }
+    out.push(card('Battery', power));
   }
 
   if (s.sd) {

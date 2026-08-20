@@ -1,9 +1,18 @@
 #pragma once
 // lwIP internals, for the TIME_WAIT purge in dl_start_scan(). Private header:
 // nothing here uses it beyond walking tcp_tw_pcbs and aborting what is on it.
+//
+// ESP8266 only, deliberately. The purge is a defragmentation remedy for an
+// allocator that cannot compact and a heap with a few KB free - see the comment
+// at the loop itself, which also records that it has never yet been observed to
+// do anything. On ESP32 lwIP lives behind a different (thread-safe, tcpip-task)
+// API and reaching into its private pcb lists from application code would be
+// both unnecessary and unsafe.
+#if defined(ARDUINO_ARCH_ESP8266)
 extern "C" {
 #include <lwip/priv/tcp_priv.h>
 }
+#endif
 // ============================================================================
 //  Datalogger framework internals: HTTP/JSON API and static file serving
 //  Included ONLY by datalogger.h (one translation unit). Beginners never need
@@ -424,7 +433,7 @@ static void dl_xfer_pump(){
 
   if(millis() - dl_xfer.progress > DL_XFER_STALL_MS){
     Serial.printf("[http] STALLED, abandoning: heap=%u block=%u q=%u\n",
-                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxFreeBlockSize(),
+                  (unsigned)heap_free_now(), (unsigned)heap_max_block_now(),
                   (unsigned)dl_xfer.cli->txBacklog());
     dl_xfer_stop(false);          // closes the file and the socket
     return;
@@ -461,7 +470,7 @@ static void dl_xfer_pump(){
   // 1040 bytes when the largest block was hovering at ~1072 meant the pump could
   // sit there refusing to make the very progress that would free the memory.
   size_t need = DL_CHUNK + 8 + 128;
-  if(ESP.getMaxFreeBlockSize() < need) return;   // wait a tick; the stall timer
+  if(heap_max_block_now() < need) return;   // wait a tick; the stall timer
                                                  // bounds how long that can last
   int n = dl_xfer.f.read(chunk_buf + hdr, DL_CHUNK);
   if(n <= 0){ dl_xfer_stop(true); return; }
@@ -569,9 +578,9 @@ void dl_send_static(H4AW_HTTPHandler* h, const char* fn, const char* mime, bool 
   // chunk plus the LittleFS file cache.
   static const size_t DL_SERVE_NEED = DL_CHUNK + 8 + 128   // one framed chunk
                                     + 200;                 // file cache + slack
-  if(ESP.getMaxFreeBlockSize() < DL_SERVE_NEED){
+  if(heap_max_block_now() < DL_SERVE_NEED){
     Serial.printf("[http] 503 too tight to serve: heap=%u block=%u (need %u)\n",
-                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxFreeBlockSize(),
+                  (unsigned)heap_free_now(), (unsigned)heap_max_block_now(),
                   (unsigned)DL_SERVE_NEED);
     // A navigation shows whatever comes back, so send something that recovers by
     // itself rather than the word "busy". Two seconds is longer than the block
@@ -759,9 +768,24 @@ size_t dl_status_json(){
 #endif
 
 #if USE_BATTERY
+  // One read for both. Called separately they each convert, so the two could
+  // straddle the absent threshold and disagree within a single status reply.
+  float bat_mv, bat_pc;
+  bat.read(bat_mv, bat_pc);
   p += snprintf(b + p, N - p, ",\"bat\":{\"mv\":%s,\"pc\":%s}",
-    dl_json_num(bat.battery_mV(), n1, sizeof(n1), 0),
-    dl_json_num(bat.battery_pc(), n2, sizeof(n2), 0));
+    dl_json_num(bat_mv, n1, sizeof(n1), 0),
+    dl_json_num(bat_pc, n2, sizeof(n2), 0));
+#endif
+
+  // External power. Without it the UI cannot distinguish an empty battery reading
+  // from a unit running happily on the charger with no cell fitted.
+  //
+  // 1 or null, matching the CSV column: only "present" is a positive detection, so
+  // everything else is null rather than a 0 that would claim more than is known.
+  // See the note in dl_sampling.h. Boards with no power-good input omit the key.
+#if DL_BOARD_COSIME
+  p += snprintf(b + p, N - p, ",\"pwr\":%s",
+    dl_ext_power() == DL_PWR_PRESENT ? "1" : "null");
 #endif
 
 #if USE_MICROSD
@@ -1067,11 +1091,15 @@ static void dl_start_scan(H4AW_HTTPHandler* h){
     // scan succeeded on its own. Kept because it is cheap, bounded, and fires
     // only in the moment before a scan - but it is unproven, so do not treat it
     // as load-bearing.
+    //
+    // ESP8266 only: see the include guard at the top of this file.
+#if defined(ARDUINO_ARCH_ESP8266)
     for(struct tcp_pcb* p = tcp_tw_pcbs; p; ){
       struct tcp_pcb* next = p->next;   // tcp_abort unlinks p
       tcp_abort(p);
       p = next;
     }
+#endif
 
     // Stop on "I claimed it", not on "I caught it running".
     //

@@ -107,10 +107,10 @@ index a13b9e9..1f96013 100644
      sort(unsorted.begin(),unsorted.end());
      for(auto const& s:unsorted) { reply(CSTR(s)); }
 diff --git a/src/H4P_WiFi.cpp b/src/H4P_WiFi.cpp
-index 2a591ac..baeacc1 100644
+index 2a591ac..6866843 100644
 --- a/src/H4P_WiFi.cpp
 +++ b/src/H4P_WiFi.cpp
-@@ -277,6 +277,21 @@ void H4P_WiFi::_gotIP(){
+@@ -277,6 +277,27 @@ void H4P_WiFi::_gotIP(){
          QLOG("Prevents fake gotIP event");
          return;
      }
@@ -123,6 +123,12 @@ index 2a591ac..baeacc1 100644
 +        extern H4_TIMER apDnsTimer;
 +        h4.cancel(apDnsTimer);
 +        apDnsTimer=nullptr;
++#if defined(ARDUINO_ARCH_ESP32)
++        // The ESP32 captive-portal responder is a raw lwIP pcb, not part
++        // of _dns53, so deleting the DNSServer does not release port 53.
++        extern void h4pDnsStop();
++        h4pDnsStop();
++#endif
 +        _stopScan();
 +        delete _dns53;
 +        _dns53=nullptr;
@@ -132,7 +138,7 @@ index 2a591ac..baeacc1 100644
  
      h4p[ipTag()]=WiFi.localIP().toString().c_str();
      h4p[ssidTag()]=CSTR(WiFi.SSID());
-@@ -377,8 +392,39 @@ void H4P_WiFi::_init(){
+@@ -377,8 +398,39 @@ void H4P_WiFi::_init(){
  
  void H4P_WiFi::_lostIP(){
      h4.cancelSingleton(H4P_TRID_HOTA);
@@ -173,7 +179,7 @@ index 2a591ac..baeacc1 100644
      if (_connected) {
          _connected = false;
  #if H4P_BLE_AVAILABLE
-@@ -395,13 +441,118 @@ uint32_t H4P_WiFi::_msg(std::vector<std::string> vs){
+@@ -395,13 +447,130 @@ uint32_t H4P_WiFi::_msg(std::vector<std::string> vs){
  }
  
  void H4P_WiFi::_rest(H4AW_HTTPHandler* handler){
@@ -222,9 +228,21 @@ index 2a591ac..baeacc1 100644
 +        // out of a command at all - the split() vectors, the command's own
 +        // strings, the JSON envelope. Set below every observed success and above
 +        // the arrival that preceded a panic (heap=2056 block=1056).
++        //
++        // H4HARDEN:arch_guard These numbers describe an ESP8266 with about 4 KB
++        // free. An ESP32 has ~300 KB and no equivalent shortage, so zero the
++        // floors there rather than leave a gate that can only ever mislead.
++        // (ESP.getMaxFreeBlockSize() does not exist on ESP32 either - the
++        // portable spelling is _HAL_maxHeapBlock(), which _reply() in
++        // H4P_WiFi.h has been using all along, thirty lines from here.)
++#if defined(ARDUINO_ARCH_ESP8266)
 +        static const uint32_t H4P_REST_MIN_HEAP  = 2200;
 +        static const uint32_t H4P_REST_MIN_BLOCK = 1100;
-+        uint32_t fh = ESP.getFreeHeap(), fb = ESP.getMaxFreeBlockSize();
++#else
++        static const uint32_t H4P_REST_MIN_HEAP  = 0;
++        static const uint32_t H4P_REST_MIN_BLOCK = 0;
++#endif
++        uint32_t fh = _HAL_freeHeap(), fb = _HAL_maxHeapBlock();
 +        if(fh < H4P_REST_MIN_HEAP || fb < H4P_REST_MIN_BLOCK){
 +            Serial.printf("[rest] BUSY heap=%u block=%u (need %u/%u)\n",
 +                       (unsigned)fh,(unsigned)fb,
@@ -293,7 +311,7 @@ index 2a591ac..baeacc1 100644
  	},nullptr,H4P_TRID_REST);
  }
  
-@@ -410,16 +561,70 @@ std::string H4P_WiFi::_execute(const std::string &msg)
+@@ -410,16 +579,78 @@ std::string H4P_WiFi::_execute(const std::string &msg)
      std::string err="";
      uint32_t res=h4puncheckedcall<H4P_SerialCmd>(cmdTag())->_simulatePayload(msg,wifiTag());
      err=h4pGetErrorMessage(res);
@@ -305,7 +323,15 @@ index 2a591ac..baeacc1 100644
 +    // once - on a heap with ~4 KB free. Together with the line cap in
 +    // H4P_WiFi.h it means a verbose command degrades into a short answer instead
 +    // of taking the device down.
++    // H4HARDEN:arch_guard 1024 is what an ESP8266 can assemble and transmit
++    // without the reply itself becoming the failing allocation. An ESP32 has no
++    // such ceiling, and truncating its console output to match would be a
++    // limitation imported from another board for no reason.
++#if defined(ARDUINO_ARCH_ESP8266)
 +    static const size_t H4P_REST_MAX_BYTES = 1024;
++#else
++    static const size_t H4P_REST_MAX_BYTES = 16384;
++#endif
      std::string fl;
      if(!res){
 +        // Reserve what this reply ACTUALLY needs, not the maximum it is allowed.
@@ -367,7 +393,7 @@ index 2a591ac..baeacc1 100644
  	return j;
  }
  
-@@ -468,8 +673,109 @@ void H4P_WiFi::_signalBad(){
+@@ -468,8 +699,109 @@ void H4P_WiFi::_signalBad(){
  
  void H4P_WiFi::_startWebserver(){
  	reset();
@@ -479,7 +505,7 @@ index 2a591ac..baeacc1 100644
      _ws=new H4AW_HTTPHandlerWS("/ws");
      _ws->onOpen([this](H4AW_WebsocketClient* skt){
          h4.queueFunction([skt, this]{ 
-@@ -522,16 +828,37 @@ void H4P_WiFi::_startWebserver(){
+@@ -522,16 +854,37 @@ void H4P_WiFi::_startWebserver(){
      _ws->onTextMessage([this](H4AW_WebsocketClient* skt,const std::string& msg)
      {
          XLOG("onTextMessage %s", msg.c_str());
@@ -518,7 +544,7 @@ index 2a591ac..baeacc1 100644
  
  	on("/rest",HTTP_GET,[this](H4AW_HTTPHandler* handler){ _rest(handler); });
  
-@@ -582,7 +909,10 @@ void H4P_WiFi::change(std::string ssid,std::string psk){ // add device / name?
+@@ -582,7 +935,10 @@ void H4P_WiFi::change(std::string ssid,std::string psk){ // add device / name?
      h4p[pskTag()]=psk;
      h4p[ssidTag()]=ssid;
      _restart();
@@ -531,7 +557,7 @@ index 2a591ac..baeacc1 100644
  #endif
  }
 diff --git a/src/H4P_WiFi.h b/src/H4P_WiFi.h
-index 84ad679..3a64bb2 100644
+index 84ad679..37bb9a5 100644
 --- a/src/H4P_WiFi.h
 +++ b/src/H4P_WiFi.h
 @@ -53,7 +53,11 @@ class H4P_WiFi: public H4Service, public H4AsyncWebServer {
@@ -547,7 +573,7 @@ index 84ad679..3a64bb2 100644
              H4AT_NVP_MAP        _lookup = {
                  {"device", h4p[deviceTag()]}};
  
-@@ -165,7 +169,73 @@ class H4P_WiFi: public H4Service, public H4AsyncWebServer {
+@@ -165,7 +169,82 @@ class H4P_WiFi: public H4Service, public H4AsyncWebServer {
                  }
  //          syscall only        
          virtual void            _init() override;
@@ -590,7 +616,16 @@ index 84ad679..3a64bb2 100644
 +// against 768 before. 24 still holds the whole "help" listing uncut, and the
 +// 1024-byte budget in _execute bounds the reply either way. Serial is
 +// unaffected - it prints line by line and never builds this at all.
++// H4HARDEN:arch_guard 24 lines is sized so the vector's largest growth step
++// (24 x 24 bytes = 576) fits an ESP8266's largest free block. On an ESP32 that
++// arithmetic is meaningless and the cap would only truncate "help" for nothing.
++// The step growth stays on both - it is a good habit, not a workaround - and the
++// _reply() headroom test below simply never trips on a large heap.
++#if defined(ARDUINO_ARCH_ESP8266)
 +#define H4P_REST_MAX_LINES 24
++#else
++#define H4P_REST_MAX_LINES 256
++#endif
 +#define H4P_REST_LINES_STEP 8
 +// H4HARDEN:rest_grow_only_if_it_fits Check at the moment of growth, not at the
 +// door - and truncate rather than die.
@@ -623,10 +658,10 @@ index 84ad679..3a64bb2 100644
                  void            _sendWS(const std::string& type,const std::string& msg);
                  void            _sendSocket(H4AW_WebsocketClient* skt, const std::string& type, const std::string& msg);
 diff --git a/src/H4P_WiFiAP.cpp b/src/H4P_WiFiAP.cpp
-index 6885b64..1537167 100644
+index 6885b64..cc87cbb 100644
 --- a/src/H4P_WiFiAP.cpp
 +++ b/src/H4P_WiFiAP.cpp
-@@ -12,12 +12,22 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
+@@ -12,12 +12,149 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
  Contact Email: TBD
  */
  #include<H4Service.h>
@@ -637,9 +672,136 @@ index 6885b64..1537167 100644
 +#ifndef H4P_USE_WS_DASHBOARD
 +#define H4P_USE_WS_DASHBOARD 0
 +#endif
++// Captive-portal DNS. On by default on both boards; set to 0 to drop the
++// "sign in to this network" popup and reach the UI at 192.168.4.1 directly.
++#ifndef H4P_AP_CAPTIVE_DNS
++#define H4P_AP_CAPTIVE_DNS 1
++#endif
++#if defined(ARDUINO_ARCH_ESP32)
++#include <lwip/tcpip.h>
++#include <lwip/udp.h>
++#include <lwip/pbuf.h>
++#include <string.h>
++#endif
  #include<H4P_WiFi.h>
  
  #if H4P_USE_WIFI_AP | H4P_WIFI_PROV_BY_BLE
++#if defined(ARDUINO_ARCH_ESP32) && H4P_AP_CAPTIVE_DNS
++// H4HARDEN:dns_start_on_tcpip_thread Start the captive-portal DNS server from the
++// lwIP tcpip thread, not from ours.
++//
++// DNSServer::start() -> AsyncUDP::listen() -> AsyncUDP::_init() -> udp_new(), and
++// ESP-IDF asserts if a raw lwIP call is made off the tcpip thread without the core
++// lock: "assert failed: udp_new udp.c:1238". That happens inside _coreStart() on
++// every boot, so the board reboot-looped before ever reaching h4setup().
++//
++// Taking LOCK_TCPIP_CORE() around the call is the OBVIOUS fix and it is wrong -
++// and so is handing the same call to tcpip_callback(). Both were tried on hardware
++// and both hung the board, in different places.
++//
++// This build has CONFIG_LWIP_TCPIP_CORE_LOCKING=y, which changes what
++// tcpip_api_call() is: not message-passing to the tcpip thread, but simply
++//     LOCK_TCPIP_CORE(); err = fn(call); UNLOCK_TCPIP_CORE();
++// and that lock is a plain FreeRTOS mutex - NOT recursive. AsyncUDP::listen() makes
++// two such calls, one via close() and one via _udp_bind(). So:
++//
++//   - holding the core lock across listen() self-deadlocks the calling task. That
++//     was the first attempt: the H4 loop stopped dead after "AP UP".
++//   - running listen() from tcpip_callback() self-deadlocks the TCPIP THREAD, which
++//     is strictly worse - that thread also serves DHCP, so the AP stays visible and
++//     a phone associates but never gets a lease. That was the second attempt, and
++//     it is what "my phone didn't obtain an ip" was.
++//
++// There is no lock discipline that rescues AsyncUDP::listen() here: _init() needs
++// the core lock held for its raw udp_new(), and the calls immediately after it need
++// it NOT held. The library is self-contradictory under this config.
++//
++// So do not use DNSServer/AsyncUDP on ESP32 at all. A captive portal needs exactly
++// one behaviour - answer every A query with the AP address - and that is a short
++// job against the raw lwIP UDP API. Everything below runs on the tcpip thread,
++// where the core lock is already held, so udp_new()/udp_bind()/udp_sendto() are all
++// legal; and nothing below calls tcpip_api_call(), so there is nothing to deadlock
++// against.
++static struct udp_pcb* h4pDnsPcb  = nullptr;
++static uint32_t        h4pDnsAddr = 0;          // AP address, network byte order
++
++static void h4pDnsRecv(void* arg, struct udp_pcb* pcb, struct pbuf* p,
++                       const ip_addr_t* addr, u16_t port) {
++    (void)arg;
++    if (!p) return;
++    uint8_t q[320];
++    // 12-byte header + the shortest possible question. Anything bigger than the
++    // buffer is not a captive-portal probe - drop it rather than answer half of it.
++    if (p->tot_len < 17 || p->tot_len > sizeof(q)) { pbuf_free(p); return; }
++    uint16_t qlen = pbuf_copy_partial(p, q, sizeof(q), 0);
++    pbuf_free(p);
++    if (qlen < 17) return;
++    if (q[2] & 0x80) return;                    // already a response
++    if (q[4] || q[5] != 1) return;              // want exactly one question
++    // Walk QNAME to its root label to find where the question ends.
++    uint16_t i = 12;
++    while (i < qlen && q[i]) {
++        if (q[i] & 0xC0) return;                // compression pointer in a query
++        i += q[i] + 1;
++    }
++    if (i + 5 > qlen) return;
++    uint16_t qtype = (q[i + 1] << 8) | q[i + 2];
++    if (qtype != 1 && qtype != 255) return;     // A or ANY only
++    i += 5;                                     // root label + QTYPE + QCLASS
++    if (i + 16 > sizeof(q)) return;
++
++    // Answer in place, on top of the query. Anything the client put after the
++    // question (an EDNS OPT record, typically) is truncated away, which is why
++    // ARCOUNT is cleared rather than preserved.
++    q[2]  = 0x81; q[3] = 0x80;                  // QR=1 RD=1 RA=1 RCODE=0
++    q[6]  = 0;    q[7]  = 1;                    // ANCOUNT=1
++    q[8]  = 0;    q[9]  = 0;                    // NSCOUNT=0
++    q[10] = 0;    q[11] = 0;                    // ARCOUNT=0
++    uint8_t* a = q + i;
++    a[0]  = 0xC0; a[1] = 0x0C;                  // NAME -> the question at offset 12
++    a[2]  = 0;    a[3] = 1;                     // TYPE A
++    a[4]  = 0;    a[5] = 1;                     // CLASS IN
++    a[6]  = 0;    a[7] = 0; a[8] = 0; a[9] = 30;// TTL 30s
++    a[10] = 0;    a[11] = 4;                    // RDLENGTH
++    memcpy(a + 12, &h4pDnsAddr, 4);
++    uint16_t rlen = i + 16;
++
++    struct pbuf* out = pbuf_alloc(PBUF_TRANSPORT, rlen, PBUF_RAM);
++    if (!out) return;                           // out of heap: let the client retry
++    memcpy(out->payload, q, rlen);
++    udp_sendto(pcb, out, addr, port);
++    pbuf_free(out);
++}
++
++static void h4pDnsStartCb(void* arg) {
++    (void)arg;
++    if (h4pDnsPcb) return;
++    h4pDnsPcb = udp_new();
++    if (!h4pDnsPcb) return;
++    if (udp_bind(h4pDnsPcb, IP4_ADDR_ANY, 53) != ERR_OK) {
++        udp_remove(h4pDnsPcb);
++        h4pDnsPcb = nullptr;
++        return;
++    }
++    udp_recv(h4pDnsPcb, h4pDnsRecv, nullptr);
++}
++
++static void h4pDnsStopCb(void* arg) {
++    (void)arg;
++    if (!h4pDnsPcb) return;
++    udp_recv(h4pDnsPcb, nullptr, nullptr);
++    udp_remove(h4pDnsPcb);
++    h4pDnsPcb = nullptr;
++}
++
++// Called from H4P_WiFi::_stopAP(). Same thread rule as the start path: post it,
++// never run it inline.
++void h4pDnsStop() { tcpip_callback(h4pDnsStopCb, nullptr); }
++#endif
++#if defined(ARDUINO_ARCH_ESP32) && !H4P_AP_CAPTIVE_DNS
++void h4pDnsStop() {}
++#endif
++
 +// H4HARDEN:ap_dns_timer
  H4_TIMER scanner;
 +H4_TIMER apDnsTimer;
@@ -650,7 +812,7 @@ index 6885b64..1537167 100644
  void appendSSIDs(std::string& base) {
      for (auto& ssid : wf_ssids){
          std::string ss=ssid;
-@@ -25,59 +35,598 @@ void appendSSIDs(std::string& base) {
+@@ -25,59 +162,639 @@ void appendSSIDs(std::string& base) {
      }
      base.pop_back();
  }
@@ -837,7 +999,25 @@ index 6885b64..1537167 100644
 +// A network on some other channel will not appear. That is a deliberate trade
 +// for a device with five sockets and single-digit KB of heap, and the UI says so
 +// rather than silently reporting an empty list.
++// H4HARDEN:arch_guard_scan_channels Everything above is an ESP8266 argument.
++//
++// Splitting the sweep exists to bound the peak bss_info allocation on a 7 KB
++// heap, and {1,6,11} exists because each ESP8266 pass costs ~2 s of SDK setup
++// whatever the dwell, so sweeping 1..13 left the AP unreachable for 26+ seconds.
++// Neither pressure exists on an ESP32: the heap is ~300 KB, and its
++// scanNetworks() takes an explicit max_ms_per_chan rather than paying that fixed
++// cost per call.
++//
++// So do NOT hand ESP32 a 13-entry list - that would recreate the outage the
++// splitting was meant to avoid, for a memory problem it does not have. One pass
++// with channel 0 means "all channels" on both cores, so the state machine runs a
++// single full-band sweep and every AP is found, including the ones on 2-5, 7-10
++// and 12-13 that {1,6,11} silently hides.
++#if defined(ARDUINO_ARCH_ESP8266)
 +static const uint8_t WF_SCAN_CHANNELS[] = {1, 6, 11};
++#else
++static const uint8_t WF_SCAN_CHANNELS[] = {0};      // 0 == every channel, one pass
++#endif
 +#define WF_SCAN_NCHANNELS (sizeof(WF_SCAN_CHANNELS)/sizeof(WF_SCAN_CHANNELS[0]))
 +// A pass that has not reported in this long is treated as lost. Without it a
 +// scan whose SDK callback never fires leaves scanComplete() returning -1 for
@@ -934,12 +1114,26 @@ index 6885b64..1537167 100644
 +//
 +// wf_ssids is filled above and untouched by this, so the project's own
 +// /api/wifi/scan still reports every network. Nothing is lost by skipping it.
-+#if H4P_USE_WS_DASHBOARD
++// H4HARDEN:arch_guard_ble_sync Gate the two events SEPARATELY. They were skipped
++// together, which is right on an ESP8266 for two different reasons but wrong on
++// an ESP32 for one of them: H4P_BLEServer genuinely does subscribe to
++// H4PE_BLESYNC there (H4P_BLE_AVAILABLE), so lumping it in with the dead
++// websocket path would silently drop the SSID list from a live BLE dashboard.
++// The heap argument above does not apply to a board with ~300 KB either.
++#if H4P_USE_WS_DASHBOARD || H4P_BLE_AVAILABLE
 +    std::string msg{opts_base};
 +    appendSSIDs(msg);
-+    h4puiSync(ssidTag(), msg);
-+    h4pbleSync(ssidTag(), msg);
-+#endif
++  #if H4P_USE_WS_DASHBOARD
++    h4puiSync(ssidTag(), msg);      // no-op here: _ws is null, dashboard not built
++  #endif
++  #if H4P_BLE_AVAILABLE
++    h4pbleSync(ssidTag(), msg);     // real subscriber on ESP32 with BT enabled
++  #endif
+ #endif
+-            WiFi.scanDelete();
+-            removeDuplicates(wf_ssids); // So WiFi repeaters won't repeat a SSID.
+-            [[fallthrough]];
+-        case -2:
 +}
 +
 +static void wf_scan_run();      // forward: the polling state machine
@@ -1048,15 +1242,24 @@ index 6885b64..1537167 100644
 +                    (unsigned)H4P_SCAN_HEAP_FLOOR, (unsigned)H4P_SCAN_BLOCK_FLOOR);
 +        return false;
 +    }
- #endif
--            WiFi.scanDelete();
--            removeDuplicates(wf_ssids); // So WiFi repeaters won't repeat a SSID.
--            [[fallthrough]];
--        case -2:
++#endif
 +
++    // H4HARDEN:arch_guard_scan_signature scanNetworks() differs in BOTH arity
++    // and meaning between the cores, and only RP2040 was accounted for.
++    //
++    //   ESP8266: (async, show_hidden, uint8 channel, uint8* ssid)
++    //   ESP32:   (async, show_hidden, bool passive, uint32_t max_ms_per_chan,
++    //             uint8_t channel, const char* ssid)
++    //
++    // So the ESP8266 call does not merely misbehave on ESP32 - `nullptr` will
++    // not convert to uint32_t and the build fails outright. Even if it did,
++    // `channel` would land in `passive` and the sweep would go all-band, which
++    // is precisely what the per-channel state machine exists to avoid.
  #ifdef ARDUINO_ARCH_RP2040
 -            WiFi.scanNetworks(true);
 +    int rc = WiFi.scanNetworks(true);
++#elif defined(ARDUINO_ARCH_ESP32)
++    int rc = WiFi.scanNetworks(true, true, false, 300, channel);
 +#else
 +    int rc = WiFi.scanNetworks(true, true, channel, nullptr);
 +#endif
@@ -1084,7 +1287,8 @@ index 6885b64..1537167 100644
  #else
 -            WiFi.scanNetworks(true, true);
 +        _H4P_PRINTF("SCAN PASS ch%u REFUSED BY SDK\n", (unsigned)channel);
-+#endif
+ #endif
+-            break;
 +    }
 +    return rc != -2;
 +}
@@ -1152,8 +1356,7 @@ index 6885b64..1537167 100644
 +    wifi_station_set_auto_connect(0);
 +    wifi_station_set_reconnect_policy(false);
 +    wifi_station_disconnect();
- #endif
--            break;
++#endif
 +    // H4HARDEN:scan_one_attempt One attempt after the settle, and let the caller
 +    // decide whether to come back.
 +    //
@@ -1290,7 +1493,7 @@ index 6885b64..1537167 100644
  #endif
  
  #if H4P_USE_WIFI_AP
-@@ -91,6 +640,8 @@ void H4P_WiFi::_apViewers() {
+@@ -91,6 +808,8 @@ void H4P_WiFi::_apViewers() {
      _uiAdd(GoTag(),H4P_UI_IMGBTN,"o");
  }
  void H4P_WiFi::_startAP(){
@@ -1299,7 +1502,7 @@ index 6885b64..1537167 100644
      h4p.gvSetInt(GoTag(),0,false);
      _apconfig = true;
  
-@@ -98,15 +649,41 @@ void H4P_WiFi::_startAP(){
+@@ -98,16 +817,69 @@ void H4P_WiFi::_startAP(){
      _dns53=new DNSServer;
  
      HAL_WIFI_disconnect();
@@ -1337,12 +1540,42 @@ index 6885b64..1537167 100644
 +    // call, so pumping it at H4WF_AP_RATE (500 ms) answered 2 queries a second
 +    // while a joining phone fires 6-10 at once - captive-portal detection then
 +    // looks like a DNS timeout. Pump faster, and drain a few per tick.
++    // H4HARDEN:dns_needs_tcpip_lock DNSServer::start() reaches AsyncUDP::_init(),
++    // which calls the raw lwIP udp_new(). On ESP32 the IDF asserts if a raw lwIP
++    // call is made off the tcpip thread without the core lock held, so this aborts
++    // the moment the AP comes up:
++    //
++    //   assert failed: udp_new udp.c:1238 (Required to lock TCPIP core functionality!)
++    //     AsyncUDP::_init -> AsyncUDP::listen -> DNSServer::start
++    //     -> H4P_WiFi::_startAP -> H4P_WiFi::_coreStart
++    //
++    // and since _coreStart() runs on every boot, the board reboot-loops before it
++    // ever reaches h4setup().
++    //
++    // Started on the tcpip thread on ESP32 - see H4HARDEN:dns_start_on_tcpip_thread
++    // at the top of this file for why the obvious LOCK_TCPIP_CORE() version
++    // deadlocks the whole stack, DHCP included.
++#if H4P_AP_CAPTIVE_DNS
++  #if defined(ARDUINO_ARCH_ESP32)
++    h4pDnsAddr = (uint32_t)WiFi.softAPIP();
++    tcpip_callback(h4pDnsStartCb, nullptr);
++  #else
      _dns53->start(53, "*", WiFi.softAPIP());
 -    h4.every(H4WF_AP_RATE,[this](){ _dns53->processNextRequest(); });
++  #endif
++#endif
++    // The 100ms pump exists only for the ESP8266 DNSServer, which is
++    // poll-driven. The ESP32 responder is called by lwIP itself and must
++    // not be pumped - _dns53 is allocated there but never started.
++#if !defined(ARDUINO_ARCH_ESP32)
 +    apDnsTimer=h4.every(100,[this](){
 +        if(!_dns53) return;
 +        for(int i=0;i<4;i++) _dns53->processNextRequest();
 +    });
++#endif
  
      _startWebserver();
  }
+-#endif
+\ No newline at end of file
++#endif

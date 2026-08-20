@@ -18,7 +18,7 @@
 // than another guess.
 #define DL_SAMPLE_HEAP_MARK(tag) \
   Serial.printf("[smp] %-8s heap=%u block=%u\n", (tag), \
-                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxFreeBlockSize())
+                (unsigned)heap_free_now(), (unsigned)heap_max_block_now())
 
 void processDataBuffered(void){
   DL_SAMPLE_HEAP_MARK("enter");
@@ -59,7 +59,11 @@ void processDataBuffered(void){
       return;
     }
   }
-  if (!gps_quarantine_active && !gps_time_sane && gps_chars_this_sample == 0) {
+  // gps_present gates the whole ladder. Without it, a board with no GPS fitted
+  // looks identical to one whose GPS has died: stale count climbs every sample,
+  // recoverGPS() re-inits an absent device, and it ends up quarantined - noise
+  // that says nothing and costs an I2C timeout each time.
+  if (gps_present && !gps_quarantine_active && !gps_time_sane && gps_chars_this_sample == 0) {
     gps_stale_count++;
     if (!gps_stale_active && gps_stale_count >= GPS_STALE_CONSECUTIVE_SAMPLES) {
       gps_stale_active = true;
@@ -159,8 +163,32 @@ void processDataBuffered(void){
 #endif
 
 #if USE_BATTERY
-  csv_int(row, bat.battery_mV());
-  csv_int(row, bat.battery_pc());
+  // csv_float, not csv_int. With no cell fitted these are NAN, and converting NAN
+  // to int is undefined - in practice the Xtensa soft-float path yields 0, which is
+  // worse than obvious garbage because "bat.mV = 0" is indistinguishable from a real
+  // reading of a dead cell. csv_float writes an empty field, matching every sensor
+  // column and the null that /api/status has always reported for the same value.
+  //
+  // One read, not two: bat.read() fills both from a single conversion, so the two
+  // columns can no longer straddle the absent threshold within one row.
+  float bat_mv, bat_pc;
+  bat.read(bat_mv, bat_pc);
+  csv_float(row, bat_mv, 0);
+  csv_float(row, bat_pc, 0);
+#endif
+
+  // External power (charger power-good). Distinguishes "no battery" from "no
+  // battery but the charger is holding the divider up" - which the battery ADC
+  // alone cannot, and which decides whether a row means anything about the cell.
+  //
+  // Only "present" is a positive detection. PG is open-drain and pulled LOW by the
+  // charger, so not-low means EITHER no external supply OR nothing wired to the pin
+  // at all, and this firmware cannot tell those apart. Reporting that as 0 would
+  // assert something it does not know, so it is left empty - the same convention
+  // every other column uses for a reading the hardware could not make.
+#if DL_BOARD_COSIME
+  if (dl_ext_power() == DL_PWR_PRESENT) csv_int(row, 1);
+  else                                  csv_append_raw(row, ",");
 #endif
 
   valid_sensor_value_count = 0;

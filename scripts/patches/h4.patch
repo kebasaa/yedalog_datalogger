@@ -1,5 +1,5 @@
 diff --git a/src/H4.cpp b/src/H4.cpp
-index 686113a..8e0182e 100644
+index 686113a..ec01836 100644
 --- a/src/H4.cpp
 +++ b/src/H4.cpp
 @@ -12,6 +12,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
@@ -10,7 +10,7 @@ index 686113a..8e0182e 100644
  
  #ifdef ARDUINO_ARCH_ESP32
  	portMUX_TYPE h4_mutex = portMUX_INITIALIZER_UNLOCKED;
-@@ -246,8 +247,51 @@ void task::createPartial(void* d,size_t l){
+@@ -246,8 +247,59 @@ void task::createPartial(void* d,size_t l){
  //
  //      H4
  //
@@ -57,9 +57,35 @@ index 686113a..8e0182e 100644
 +		//
 +		// with no client connected and q=7 mbx=0, so nothing was holding it but
 +		// leaked buffers. Run the cleanup, then report the failure.
++		//
++		// One ESP32 caveat: on success the chain runs DEFERRED, re-queued onto
++		// the H4 loop by task::_chain(). Here it runs synchronously, on whatever
++		// thread called add() - and on ESP32 the lwIP callback that motivated
++		// this (H4AsyncTCP _raw_recv) runs on the tcpip FreeRTOS task, not the
++		// H4 loop. Harmless for that caller's "free(cpydata)", but any chain
++		// function touching H4 state would be crossing a thread boundary it does
++		// not cross on the success path. ESP8266 has one thread, so no issue.
 +		if(_c) _c();
 +		return nullptr;
 +	}
  #if H4_HOOK_TASKS
  	H4::taskHook(t,1);
  #endif
+diff --git a/src/H4.h b/src/H4.h
+index f8ed52e..a777320 100644
+--- a/src/H4.h
++++ b/src/H4.h
+@@ -313,6 +313,13 @@ static void h4Chunker(T &x,std::function<void(typename T::iterator)> fn,uint32_t
+             },
+         final,
+         H4_CHUNKER_ID);
++    // H4HARDEN:chunker_null_guard add() can now return nullptr (see H4.cpp) and
++    // this is the ONE place that dereferences the handle without checking, so
++    // the "callers already test before use" claim in that patch is not true
++    // here. Reached from H4P_UPNPServer and, more importantly, H4P_BLEServer -
++    // which is ESP32-only - so without this the OOM panic that change removed
++    // comes straight back as a LoadProhibited null dereference on ESP32.
++    if(!p) return;
+     typename T::iterator chunkIt=x.begin();
+     p->createPartial((void *)&chunkIt, sizeof(typename T::iterator));
+     p->lastRites=[=]{

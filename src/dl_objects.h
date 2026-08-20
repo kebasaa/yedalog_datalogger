@@ -244,7 +244,15 @@ const uint32_t CRITICAL_SENSOR_LOSS_SAMPLES = 45;
 const uint32_t GPS_I2C_HARD_FAULT_SAMPLES = 6;
 const uint32_t SUPERVISOR_MIN_UPTIME_MS = 600000UL;
 const uint32_t SUPERVISOR_RESTART_COOLDOWN_MS = 1800000UL;
-const uint32_t BOOT_GPS_GRACE_MS = 120000UL;
+// From dl_board.h. 120 s on the always-on 8266, which has all the time in the
+// world to wait for a first fix. It becomes 0 on a duty-cycled COSIME, where a
+// whole wake is shorter than the grace period - so the persisted-clock fallback
+// would never fire and a unit with no GPS would never log at all.
+// How often to re-probe for a GPS that was not there at boot. Slow on purpose:
+// the point of detecting absence is to stop paying for it.
+const uint32_t GPS_REPROBE_MS = 60000;
+
+const uint32_t BOOT_GPS_GRACE_MS = DL_BOOT_GPS_GRACE_MS;
 const uint16_t GPS_YEAR_MIN = 2026;
 const uint16_t GPS_YEAR_MAX = 2030;
 const uint32_t GPS_MAX_TIME_JUMP_SECONDS = 86400UL;
@@ -275,6 +283,15 @@ uint32_t gps_quarantine_count = 0;
 uint32_t gps_quarantine_until_ms = 0;
 uint32_t last_gps_recovery_ms = 0;
 bool gps_stale_active = false;
+// Is a GPS actually there? gps.init() probes the device, but its result used to be
+// printed and thrown away: the 250 ms poll timer was armed regardless. With no GPS
+// fitted that means an I2C transaction to an absent address every quarter second -
+// and on ESP32, where Wire has a 200 ms timeout rather than an immediate NACK, most
+// of the H4 loop is then spent waiting. It also drives the stale/recovery/quarantine
+// ladder into repeatedly "recovering" a device that was never present.
+bool gps_present = false;
+H4_TIMER gps_probe_timer = nullptr;   // slow re-probe while absent
+
 bool gps_quarantine_active = false;
 bool gps_time_sane = false;
 bool gps_stale_status_pending = false;

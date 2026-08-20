@@ -286,6 +286,12 @@ void build_data_header() {
 #if USE_BATTERY
   csv_append_raw(header, "bat.mV,bat.perc,");
 #endif
+  // Column order here MUST match processDataBuffered() exactly. COSIME only: the
+  // ESP8266 has no power-good input, so adding the column there would be a field
+  // that is always the same value.
+#if DL_BOARD_COSIME
+  csv_append_raw(header, "pwr.ext,");
+#endif
 
   // Type-major: for each sensor type, one column group per instance, suffixed
   // with the multiplexer channel (.b<N>). This order MUST match the data-row
@@ -359,6 +365,13 @@ void build_data_header() {
 void dl_i2c_apply_limits() {
 #if defined(ARDUINO_ARCH_ESP8266)
   Wire.setClockStretchLimit(I2C_CLOCK_STRETCH_US);
+#elif defined(ARDUINO_ARCH_ESP32)
+  // Same problem, different API. ESP32 Wire has no clock-stretch limit; what it
+  // has is a transaction timeout, defaulting to 50 ms (Wire.cpp: _timeOutMillis).
+  // The SCD30 legitimately holds SCL for up to 150 ms, so with the default a
+  // stretching sensor is reported as ABSENT rather than slow - which is exactly
+  // how it presents: a fast NACK sweep that finds nothing.
+  Wire.setTimeOut((uint16_t)(I2C_CLOCK_STRETCH_US / 1000));
 #endif
 }
 
@@ -368,30 +381,38 @@ void dl_i2c_apply_limits() {
 // ESP resets, its sensors do not - and only removing power clears it.
 // Returns false if the bus is still unusable afterwards.
 bool dl_i2c_bus_recover() {
-  pinMode(SDA, INPUT_PULLUP);
-  pinMode(SCL, INPUT_PULLUP);
+  // Bit-banged recovery has to use the same pins the peripheral does. SDA/SCL are
+  // core macros that happen to be right on both boards, but on COSIME they are
+  // right by coincidence rather than by configuration - name them explicitly.
+#if DL_BOARD_COSIME
+  const uint8_t sda_pin = DL_PIN_SDA, scl_pin = DL_PIN_SCL;
+#else
+  const uint8_t sda_pin = SDA, scl_pin = SCL;
+#endif
+  pinMode(sda_pin, INPUT_PULLUP);
+  pinMode(scl_pin, INPUT_PULLUP);
   delayMicroseconds(5);
 
   // Nothing a master can do about this one: we drive SCL, so if it reads low
   // something else is holding it down and only a power cycle will help.
-  if (digitalRead(SCL) == LOW) return false;
-  if (digitalRead(SDA) == HIGH) return true;      // already idle
+  if (digitalRead(scl_pin) == LOW) return false;
+  if (digitalRead(sda_pin) == HIGH) return true;      // already idle
 
   // Nine clocks is enough for a slave to finish any byte it thinks it is sending.
-  for (int i = 0; i < 9 && digitalRead(SDA) == LOW; ++i) {
-    pinMode(SCL, OUTPUT);
-    digitalWrite(SCL, LOW);
+  for (int i = 0; i < 9 && digitalRead(sda_pin) == LOW; ++i) {
+    pinMode(scl_pin, OUTPUT);
+    digitalWrite(scl_pin, LOW);
     delayMicroseconds(5);
-    pinMode(SCL, INPUT_PULLUP);                   // released, so stretching still works
+    pinMode(scl_pin, INPUT_PULLUP);                   // released, so stretching still works
     delayMicroseconds(5);
   }
-  bool freed = digitalRead(SDA) == HIGH;
+  bool freed = digitalRead(sda_pin) == HIGH;
 
   // STOP condition: SDA rises while SCL is high.
-  pinMode(SDA, OUTPUT);
-  digitalWrite(SDA, LOW);
+  pinMode(sda_pin, OUTPUT);
+  digitalWrite(sda_pin, LOW);
   delayMicroseconds(5);
-  pinMode(SDA, INPUT_PULLUP);
+  pinMode(sda_pin, INPUT_PULLUP);
   delayMicroseconds(5);
   return freed;
 }
@@ -402,7 +423,7 @@ bool dl_i2c_bus_reset() {
 #if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2040)
   Wire.end();
 #endif
-  Wire.begin();
+  dl_wire_begin();
   dl_i2c_apply_limits();
   return ok;
 }
@@ -618,7 +639,10 @@ bool activate_rtc_boot_time(uint32_t now_ms) {
   last_fresh_gps_epoch_valid = true;
   gps_boot_locked = true;
   boot_time_from_rtc = true;
-  strncpy(boot_time_source_buf, "rtc", sizeof(boot_time_source_buf) - 1);
+  // "rtc" on the 8266 (RTC user memory - survives a watchdog, not a power cut),
+  // "ds3231" on COSIME (survives both). Kept distinct so old CSVs stay readable
+  // and a reader can tell the two guarantees apart.
+  strncpy(boot_time_source_buf, DL_RTC_SOURCE_NAME, sizeof(boot_time_source_buf) - 1);
   boot_time_source_buf[sizeof(boot_time_source_buf) - 1] = '\0';
   format_utc_date(rtc_boot_epoch + ((now_ms - boot_ms) / 1000UL), last_valid_gps_date, sizeof(last_valid_gps_date));
   boot_time_from_rtc_status_pending = true;

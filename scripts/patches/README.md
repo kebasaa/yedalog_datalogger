@@ -21,6 +21,51 @@ git -C C:\path\to\H4Plugins apply C:\path\to\project\scripts\patches\h4plugins.p
 refuses to run if they disagree, so a moved pin is reported as a moved pin rather
 than as a mysterious context mismatch.
 
+## These patches apply to EVERY environment
+
+`extra_scripts` lives in `[common]`, and all five environments —
+`d1_mini_pro`, `nodemcuv2`, `esp32doit-devkit-v1`, `esp32s3-devkitc`, `pico` —
+inherit it. PlatformIO gives each its own `.pio/libdeps/<env>/`, and
+`patch_h4.py` patches whichever one is being built. It has no platform check, by
+design.
+
+That matters because most of this work was measured on an ESP8266 with about 7 KB
+of free heap, and a good deal of it is meaningless or harmful anywhere else. **So
+the rule is: fence anything board-specific in the code, not by withholding the
+patch.**
+
+```c
+#if defined(ARDUINO_ARCH_ESP8266)
+    static const uint32_t H4P_REST_MIN_HEAP = 2200;   // measured on this board
+#else
+    static const uint32_t H4P_REST_MIN_HEAP = 0;      // no such shortage
+#endif
+```
+
+Withholding the whole patch on non-ESP8266 was considered and rejected: roughly
+forty of these hunks are ordinary bug fixes that any board wants — null-pointer
+and empty-container guards, an out-of-bounds MQTT read, WebSocket frame bounds
+checks, a `DNSServer` leak, and an `err_t` returned through a `size_t` that
+silently truncated transmits. Splitting each patch in two was rejected as well:
+overlapping hunks against one file are order-dependent, and the regeneration
+workflow below assumes a single working tree.
+
+When adding a hunk, decide which of these it is:
+
+- **portable bug fix** — leave unguarded, every board benefits;
+- **ESP8266 heap tuning** (a byte threshold, a size cap, a channel list) — guard
+  it, and give the `#else` a value that suits a large heap;
+- **an ESP8266-only API** (`ESP.getMaxFreeBlockSize()`, `wifi_station_*`,
+  `<lwip/priv/tcp_priv.h>`) — guard it, or use the portable spelling. H4 already
+  provides `_HAL_freeHeap()` / `_HAL_maxHeapBlock()`, and this project provides
+  `heap_free_now()` / `heap_max_block_now()` in `src/dl_core.h`.
+
+Watch for APIs that exist on both cores with **different signatures** — a guard
+is still required. `WiFi.scanNetworks()` is the example: ESP8266 takes
+`(async, hidden, channel, ssid*)`, ESP32 takes
+`(async, hidden, passive, max_ms_per_chan, channel, ssid*)`, so the ESP8266 call
+does not merely misbehave on ESP32, it fails to compile.
+
 It reads the **Git tag**, not `library.properties`, because upstream repeatedly
 ships releases without bumping that file: H4AsyncWebServer 0.0.11 declares
 `0.0.10`, and ArmadilloHTTP 0.2.0 declares `0.1.9`. The file is only a fallback

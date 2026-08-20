@@ -37,6 +37,7 @@ H4_USE_PLUGINS(PROJ_BAUD_RATE, H4_Q_CAPACITY, false) // Serial baud rate, Q size
 
 // ---- Framework implementation, relocated verbatim from the old main.cpp ----
 // Order is significant: each fragment depends on symbols defined above it.
+#include "dl_board.h"     // pins and per-board constants (must precede the rest)
 #include "dl_glue.h"      // h4_gv* definitions, core includes, BIG_SIZE
 #include "dl_objects.h"   // plugin + sensor objects, global state, buffers/structs
 #include "dl_core.h"      // CSV/time/RTC/heap helpers, I2C+GPS recovery, WiFi/MQTT callbacks

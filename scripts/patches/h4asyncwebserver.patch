@@ -128,10 +128,10 @@ index b60b7de..4da8531 100644
          params[nvp[0]]=urldecode(value);
      }
 diff --git a/src/H4AsyncWebServer.cpp b/src/H4AsyncWebServer.cpp
-index fa47e6f..a36a8ae 100644
+index fa47e6f..54864ad 100644
 --- a/src/H4AsyncWebServer.cpp
 +++ b/src/H4AsyncWebServer.cpp
-@@ -61,37 +61,156 @@ void H4AsyncWebServer::reset(){
+@@ -61,37 +61,164 @@ void H4AsyncWebServer::reset(){
      H4AW_PRINT1("H4AsyncWebServer::reset() handlers cleared\n");
  }
  
@@ -290,7 +290,15 @@ index fa47e6f..a36a8ae 100644
 -    r->_blen=atoi(r->_getHeader(_rqHeaders,txtContentLength()).data());
 -    if(r->_blen){ // refactor get
 +    // H4HARDEN:web_body_bounds
++    // H4HARDEN:arch_guard 2048 is an ESP8266 number - a body larger than that
++    // cannot be buffered on a heap with a few KB free, so refusing it with a 413
++    // beats failing an allocation mid-parse. An ESP32 absorbs that trivially, and
++    // keeping the 8266 ceiling there would reject perfectly ordinary POSTs.
++#if defined(ARDUINO_ARCH_ESP8266)
 +    static const size_t H4AW_MAX_REQUEST_BODY=2048;
++#else
++    static const size_t H4AW_MAX_REQUEST_BODY=32768;
++#endif
 +    std::string content_length=r->_getHeader(_rqHeaders,txtContentLength());
 +    r->_blen=0;
 +    if(!content_length.empty()){
