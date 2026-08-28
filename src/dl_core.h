@@ -143,15 +143,24 @@ uint32_t rtc_record_crc(const RtcRestartRecord& record) {
   return record.magic ^ record.version ^ record.epoch ^ record.sample_counter ^ record.reason ^ 0xA5A55A5AUL;
 }
 
+// Year-range sanity for a clock that did not come from GPS - the ESP8266 RTC
+// record, or the COSIME DS3231. Deliberately the same window the GPS path uses,
+// so a persisted clock cannot seed the logger with a date that GPS itself would
+// have rejected outright.
+bool is_rtc_epoch_sane(uint32_t epoch) {
+  if (epoch == 0) return false;
+  uint16_t year;
+  uint8_t month, day, hour, minute, second;
+  epoch_to_utc(epoch, year, month, day, hour, minute, second);
+  return year >= GPS_YEAR_MIN && year <= GPS_YEAR_MAX;
+}
+
 bool read_rtc_restart_record(RtcRestartRecord& record) {
 #if defined(ARDUINO_ARCH_ESP8266)
   if (!ESP.rtcUserMemoryRead(RTC_RESTART_OFFSET, (uint32_t*)&record, sizeof(record))) return false;
   if (record.magic != RTC_RESTART_MAGIC || record.version != RTC_RESTART_VERSION) return false;
   if (record.crc != rtc_record_crc(record)) return false;
-  uint16_t year;
-  uint8_t month, day, hour, minute, second;
-  epoch_to_utc(record.epoch, year, month, day, hour, minute, second);
-  return year >= GPS_YEAR_MIN && year <= GPS_YEAR_MAX;
+  return is_rtc_epoch_sane(record.epoch);
 #else
   (void)record;
   return false;
@@ -169,6 +178,16 @@ void write_rtc_restart_record(uint32_t epoch, uint32_t reason) {
   record.reason = reason;
   record.crc = rtc_record_crc(record);
   ESP.rtcUserMemoryWrite(RTC_RESTART_OFFSET, (uint32_t*)&record, sizeof(record));
+#elif DL_BOARD_COSIME
+  // The DS3231 is the COSIME equivalent of the 8266's RTC user memory, but a
+  // stronger one: user memory survives a watchdog and dies with the rail, the
+  // DS3231 survives both. Same callers, same contract - "this epoch is now
+  // trusted, persist it" - so writing it here means manual settime and the GPS
+  // paths discipline the clock without either of them knowing it exists.
+  (void)reason;
+  if (epoch == 0 || !ds3231_present) return;
+  if (!is_rtc_epoch_sane(epoch)) return;       // never persist a date we would reject
+  rtc.write(epoch);
 #else
   (void)epoch;
   (void)reason;
@@ -220,6 +239,17 @@ uint32_t calculated_timestamp_epoch(bool gps_time_fresh, bool gps_time_sane_now,
     last_fresh_gps_epoch = gps_epoch;
     last_fresh_gps_millis = now_ms;
     last_fresh_gps_epoch_valid = true;
+#if DL_BOARD_COSIME
+    // Push GPS time into the battery-backed clock, so the next boot starts with a
+    // real date instead of waiting for a fix. Fenced to COSIME on purpose: the
+    // 8266 persists to RTC user memory only on manual settime and on the hard
+    // fault path, and widening that is a separate decision from adding a DS3231.
+    if (!rtc_ever_synced || (uint32_t)(now_ms - rtc_last_sync_ms) >= RTC_SYNC_INTERVAL_MS) {
+      write_rtc_restart_record(gps_epoch, RTC_REASON_GPS_SYNC);
+      rtc_ever_synced = true;
+      rtc_last_sync_ms = now_ms;
+    }
+#endif
     strncpy(boot_time_source_buf, "gps", sizeof(boot_time_source_buf) - 1);
     boot_time_source_buf[sizeof(boot_time_source_buf) - 1] = '\0';
     if (source) *source = "gps";

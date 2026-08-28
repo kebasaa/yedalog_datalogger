@@ -43,6 +43,13 @@ class SEN0465 {
 	  float  airO2(void);
     float  airT(void);
     float  rawV(void);
+
+    // Did the last init() succeed? Every reading below returns NAN when this is
+    // false, so a caller that finds it false knows a re-init is worth trying -
+    // this part is routinely not answering yet a couple of seconds into boot,
+    // and used to come good only when an unrelated I2C error happened to trigger
+    // recoverI2C(). Matches Battery::is_battery_present() and DS3231::is_present().
+    bool   is_present(void) const { return sensorPresent; }
 	
   private:
     DFRobot_GAS_I2C sen;

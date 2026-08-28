@@ -128,6 +128,10 @@ void h4setup(){
   h4p.addCmd("cal_select", 0, 0, cal_select_cmd);
   // Start the clock by hand so the logger can record before it has a GPS fix.
   h4p.addCmd("settime", 0, 0, settime_cmd);
+#if DL_BOARD_COSIME
+  h4p.addCmd("setwake", 0, 0, setwake_cmd);
+  h4p.addCmd("poweroff", 0, 0, poweroff_cmd);
+#endif
 
   // Non-i2c devices
 #if RUN_TEST
@@ -180,6 +184,63 @@ Serial.print(F("- MicroSD:                  "));
     ? F("Ready")
     : F("STUCK (SCL held low - power-cycle the logger)"));
 
+  // Battery-backed clock. Probed here, after the bus is up but before any
+  // multiplexer channel is selected: the DS3231 sits on the MAIN bus next to the
+  // TCA9548A, so this is the one point in the sequence where the bus is
+  // unambiguously pointed at it.
+  //
+  // This is what makes COSIME able to start logging on its own. Without it the
+  // board has no clock that survives a reboot, so it sits at "Waiting for first
+  // fresh/sane GPS date/time" until someone types settime - and with no GPS
+  // fitted, forever.
+#if DL_BOARD_COSIME
+  Serial.print(F("- DS3231 clock:             "));
+  ds3231_present = i2c_bus_ok && rtc.init();
+  if (!i2c_bus_ok) {
+    Serial.println(F("Skipped (bus stuck)"));
+  } else if (!ds3231_present) {
+    Serial.println(F("Failed (not fitted?)"));
+  } else {
+    uint32_t rtc_epoch = 0;
+    if (rtc.read(rtc_epoch) && is_rtc_epoch_sane(rtc_epoch)) {
+      rtc_time_valid = true;
+      rtc_boot_epoch = rtc_epoch;
+      // "waiting", not the source name: the GPS still gets its grace period to
+      // produce something better. activate_rtc_boot_time() stamps the real
+      // source if and when the fallback actually fires.
+      strncpy(boot_time_source_buf, "waiting", sizeof(boot_time_source_buf) - 1);
+      boot_time_source_buf[sizeof(boot_time_source_buf) - 1] = '\0';
+      char when[24];
+      format_utc_timestamp(rtc_epoch, when, sizeof(when));
+      Serial.printf("Success (%s UTC)\n", when);
+    } else if (rtc.lost_power()) {
+      // The chip is fine, its oscillator stopped - no coin cell, or a flat one.
+      Serial.println(F("Success (clock never set - needs settime or GPS)"));
+    } else {
+      Serial.println(F("Success (time out of range - needs settime or GPS)"));
+    }
+
+    // Wake cause, then release the alarm. ORDER IS LOAD-BEARING, TWICE OVER:
+    //
+    //  1. Read A1F BEFORE clearing it. Set means the alarm woke us, clear means
+    //     the wake button did. Reported only - nothing branches on it while it
+    //     is still untested whether SW2 disturbs the flag through R3.
+    //  2. Clear A1F only HERE, long after initVariant() asserted the latch pin.
+    //     A1F holds SQW low and SQW holds the 3V3 rail on, so clearing it before
+    //     the firmware is holding GPIO3 removes the board's own power mid-boot.
+    //     initVariant() runs before the Arduino task; this runs inside h4setup().
+    //     Never move this earlier, and never move the latch assert later.
+    //
+    // It must happen at all, though: leave A1F set and SQW stays low, which pins
+    // the latch closed so the board can never power off and the next alarm can
+    // never re-assert it.
+    woke_on_alarm = rtc.alarm_fired();
+    rtc.clear_alarm_flag();
+    Serial.print(F("- Wake cause:               "));
+    Serial.println(woke_on_alarm ? F("DS3231 alarm") : F("button or power-on"));
+  }
+#endif
+
   // i2c multiplexer
 #if I2C_MULTI
   Serial.print(F("- i2c multiplexer           "));
@@ -192,18 +253,16 @@ Serial.print(F("- MicroSD:                  "));
   }
 #endif
 
-  // The Qwiic GPS ground is switched by a low-side FET on COSIME (PWR_SW1), so the
-  // GPS is electrically dead until this is asserted - which is exactly why the
-  // first COSIME boot logged "XA1110 GPS: Failed". No-op on the 8266.
-  dl_gps_power(true);
-  delay(50);                    // let the rail settle before probing
+  // PWR_SW1 was asserted in initVariant() and is never released - see the comment
+  // there. An earlier version dropped it whenever no GPS answered, which sounded
+  // thrifty and was the one state that can hang the main I2C bus: the low-side
+  // FET opens the GPS's ground while +3V3 and the bus pull-ups stay connected, so
+  // the part back-powers instead of switching off.
 #if USE_GPS
   Serial.print(F("  - XA1110 GPS:             "));
   gps_present = i2c_bus_ok && gps.init();
   Serial.println(!i2c_bus_ok ? F("Skipped (bus stuck)")
                             : gps_present ? F("Success") : F("Failed (not fitted?)"));
-  // Nothing there: drop its supply again rather than power an empty connector.
-  if (!gps_present) dl_gps_power(false);
   dl_i2c_apply_limits();   // SparkFun_I2C_GPS calls Wire.begin(): resets the limit
 #endif
 
@@ -249,11 +308,48 @@ Serial.print(F("- MicroSD:                  "));
 #endif
 
 #if USE_SEN0465
+#if DL_BOARD_COSIME
+  // Retry until every instance answers or the bound expires, whichever is first.
+  // One shared loop, so the worst case is a single timeout for the whole set
+  // rather than one per absent channel. Report the elapsed time: the bound above
+  // should be set from what this actually prints, not from a guess.
+  {
+    // Per instance, not per group. An unpopulated channel keeps the shared loop
+    // running to the full timeout, so a group figure would report the timeout for
+    // every sensor and hide the one number this exists to measure: how long the
+    // fitted part actually takes to answer. That number sets both this bound and
+    // the always-on threshold, so it has to be the real one.
+    uint32_t probe_t0 = millis();
+    uint32_t ready_ms[SEN_COUNT];
+    for (size_t i = 0; i < SEN_COUNT; ++i) ready_ms[i] = 0;
+    if (i2c_bus_ok) {
+      for (;;) {
+        bool all_present = true;
+        for (size_t i = 0; i < SEN_COUNT; ++i) {
+          if (sen_sensors[i]->is_present()) continue;
+          if (sen_sensors[i]->init()) ready_ms[i] = millis() - probe_t0;
+          else                        all_present = false;
+        }
+        if (all_present || (millis() - probe_t0) >= SEN_BOOT_PROBE_TIMEOUT_MS) break;
+        delay(SEN_BOOT_PROBE_INTERVAL_MS);
+      }
+    }
+    for (size_t i = 0; i < SEN_COUNT; ++i) {
+      Serial.printf("  - SEN0465 sensor (bus %u):   ", (unsigned)sen_buses[i]);
+      if (!i2c_bus_ok)                       Serial.println(F("Skipped (bus stuck)"));
+      else if (sen_sensors[i]->is_present()) Serial.printf("Success (answered after %lu ms)\n",
+                                               (unsigned long)ready_ms[i]);
+      else                                   Serial.printf("Failed (gave up after %lu ms)\n",
+                                               (unsigned long)SEN_BOOT_PROBE_TIMEOUT_MS);
+    }
+  }
+#else
   for (size_t i = 0; i < SEN_COUNT; ++i) {
     Serial.printf("  - SEN0465 sensor (bus %u):   ", (unsigned)sen_buses[i]);
     Serial.println(!i2c_bus_ok ? F("Skipped (bus stuck)")
                                : sen_sensors[i]->init() ? F("Success") : F("Failed"));
   }
+#endif
 #endif
 
 #if USE_ADS1115
@@ -312,17 +408,15 @@ Serial.print(F("- MicroSD:                  "));
   if (gps_present) {
     gps_start_polling();
   } else {
+    // Re-probe only. The supply is not touched: PWR_SW1 stays asserted for the
+    // life of the board, so a GPS plugged in later is already grounded and simply
+    // starts answering.
     gps_probe_timer = h4.every(GPS_REPROBE_MS, [gps_start_polling](){
-      dl_gps_power(true);
-      delay(50);
-      if (gps.init()) {
-        gps_present = true;
-        dl_notify("GPS appeared - starting polling");
-        if (gps_probe_timer) { h4.cancel(gps_probe_timer); gps_probe_timer = nullptr; }
-        gps_start_polling();
-      } else {
-        dl_gps_power(false);
-      }
+      if (!gps.init()) return;
+      gps_present = true;
+      dl_notify("GPS appeared - starting polling");
+      if (gps_probe_timer) { h4.cancel(gps_probe_timer); gps_probe_timer = nullptr; }
+      gps_start_polling();
     });
   }
 #endif

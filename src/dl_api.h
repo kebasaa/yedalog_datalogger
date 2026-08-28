@@ -750,6 +750,17 @@ size_t dl_status_json(){
     gps_boot_locked ? "true" : "false", boot_time_source_buf,
     reset_reason_buf, rtc_time_valid ? "true" : "false");
 
+  // The battery-backed clock, separately from "rtc" above: that field says only
+  // whether a persisted time was usable at boot, which stays false when the chip
+  // is fitted but has never been set. Distinguishing "no DS3231" from "DS3231
+  // whose oscillator stopped" is what tells you to fit a coin cell rather than
+  // go looking for a wiring fault.
+#if DL_BOARD_COSIME
+  p += snprintf(b + p, N - p, ",\"ds3231\":{\"present\":%s,\"lost\":%s}",
+    ds3231_present ? "true" : "false",
+    rtc.lost_power() ? "true" : "false");
+#endif
+
 #if USE_GPS
   p += snprintf(b + p, N - p,
     ",\"gps\":{\"date\":%s,\"fresh\":%s,\"sane\":%s,\"loc\":%s,\"sat\":%lu,\"hdop\":%s"

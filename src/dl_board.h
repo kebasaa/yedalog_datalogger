@@ -104,6 +104,22 @@
 extern "C" void initVariant() {
   pinMode(DL_PIN_LATCH, OUTPUT);
   digitalWrite(DL_PIN_LATCH, DL_LATCH_ACTIVE);
+
+  // PWR_SW1 must be defined this early too, for a different reason. It gates the
+  // GPS's GROUND through one half of the FDC6561AN, there is no gate pull-down,
+  // and ESP32-S3 pins are high-Z until configured - so between power-on and the
+  // first pinMode the GPS's state is whatever the gate happens to float to.
+  //
+  // Driven HIGH, and never dropped on this board revision. Low-side switching
+  // does not actually remove power: J12 pin 2 sits on +3V3 permanently and J12
+  // pins 3/4 are on the main I2C bus behind the 4k7 pull-ups, so opening the
+  // ground makes the GPS back-power through those pull-ups and its own ESD
+  // diodes. Its local ground floats to about a diode below 3V3 - alive enough to
+  // keep loading, or holding, a bus that also carries the DS3231 and the
+  // TCA9548A. A held SDA there hangs everything in a way no soft reset clears.
+  // Nothing in this firmware calls dl_gps_power(false); see the note there.
+  pinMode(DL_PIN_GPS_PWR, OUTPUT);
+  digitalWrite(DL_PIN_GPS_PWR, HIGH);
 }
 #endif
 
@@ -147,6 +163,12 @@ inline void dl_adc_begin() {
 
 // The Qwiic GPS connector's ground is switched by a low-side FET on COSIME, so the
 // GPS is dead until this is asserted. On the 8266 the GPS is simply always powered.
+//
+// NOTHING CALLS THIS WITH false ON THIS BOARD REVISION, and that is deliberate -
+// see the reasoning in initVariant() above. The signature is kept because a
+// respin that moves the switch high-side onto J12 pin 2 makes a real cutoff
+// possible, at which point scheduling can start using it. Until then GPIO17 is
+// asserted once, at reset, and left alone.
 inline void dl_gps_power(bool on) {
 #if DL_BOARD_COSIME
   pinMode(DL_PIN_GPS_PWR, OUTPUT);

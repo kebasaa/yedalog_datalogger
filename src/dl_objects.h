@@ -83,6 +83,18 @@ Battery bat;
 GPS gps(nullptr, 0);
 #endif
 
+// Battery-backed clock. COSIME only - the Wemos has no such part and keeps using
+// the ESP8266 RTC user memory instead. Like the GPS it is on the main I2C bus,
+// beside the multiplexer rather than behind it.
+#if DL_BOARD_COSIME
+# include <DS3231.h>
+DS3231 rtc;
+bool ds3231_present = false;
+// Set from A1F at boot, before it is cleared: true means the alarm woke us,
+// false means the wake button or a cold power-on did. Reported, not acted on.
+bool woke_on_alarm = false;
+#endif
+
 // --- Multiplexer sensors ----------------------------------------------------
 // One storage/pointer/count trio per type, sized from the *_BUSES list the user
 // wrote in main.cpp. Objects are default-constructed here and bound to their
@@ -252,6 +264,43 @@ const uint32_t SUPERVISOR_RESTART_COOLDOWN_MS = 1800000UL;
 // the point of detecting absence is to stop paying for it.
 const uint32_t GPS_REPROBE_MS = 60000;
 
+// SEN0465 boot probe. sen.begin() is only an address ACK, and this part does not
+// answer it for the first few seconds after power-up - so a single probe at boot
+// reports "Failed" for a sensor that is perfectly alive. It used to be rescued by
+// accident, when recoverI2C() re-ran init() after an unrelated bus error; a
+// duty-cycled wake that sees no bus error would simply log NAN for O2 and sleep.
+//
+// Retried as a group rather than per instance, so an unpopulated channel costs
+// one timeout for the whole set instead of one each.
+// MEASURED, not guessed: the fitted sensor answers 210-211 ms into the probe
+// loop, over three consecutive boots. 1000 ms is roughly five times that, which
+// is margin for a colder or slower part without being a boot-time tax.
+//
+// The bound is paid IN FULL on every boot for any channel with nothing on it,
+// because the loop cannot know the difference between absent and still-warming.
+// With SEN0465_BUSES declaring 0 and 1 while only 0 is fitted, that is the single
+// largest term in boot time - it was 5 s before this was measured. Narrowing the
+// *_BUSES lists to the hardware actually present is worth more than tuning this.
+#if DL_BOARD_COSIME
+const uint32_t SEN_BOOT_PROBE_TIMEOUT_MS  = 1000;
+const uint32_t SEN_BOOT_PROBE_INTERVAL_MS = 100;
+// Safety net for a warm-up longer than the bound above. Rate-limited so the three
+// reads in one sample do not each cost an I2C probe when the part is absent.
+const uint32_t SEN_REPROBE_MS = 10000;
+uint32_t sen_last_reprobe_ms = 0;
+// ...and bounded, because it cannot tell "still warming up" from "nothing on this
+// channel". Left unbounded it probes an empty connector forever, and each failed
+// probe is a real bus error: it showed up as i2c_error_count and
+// i2c_recovery_count climbing on a board whose sensors were all perfectly happy.
+// Three rounds is ~30 s, already two orders of magnitude beyond the 210 ms the
+// fitted part actually needs, and it stops quickly on a channel that is simply
+// empty. Measured with the net disabled: bus errors still appear by the third
+// sample, because the sampler reads the unpopulated bus-1 instances every cycle
+// regardless - that is the real source, and narrowing SEN0465_BUSES is its fix.
+const uint8_t  SEN_REPROBE_MAX_ROUNDS = 3;
+uint8_t sen_reprobe_rounds = 0;
+#endif
+
 const uint32_t BOOT_GPS_GRACE_MS = DL_BOOT_GPS_GRACE_MS;
 const uint16_t GPS_YEAR_MIN = 2026;
 const uint16_t GPS_YEAR_MAX = 2030;
@@ -354,6 +403,16 @@ const uint32_t RTC_REASON_GPS_I2C_HARD_FAULT = 1;
 // stored record still says why it was written; the reason is carried through to
 // the CSV, and reusing 1 would report a hardware fault that never happened.
 const uint32_t RTC_REASON_MANUAL_TIME = 2;
+const uint32_t RTC_REASON_GPS_SYNC = 3;
+
+// Disciplining the battery-backed clock from GPS. Once per boot when GPS first
+// comes good, then no more than daily: a DS3231 drifts by a couple of minutes a
+// YEAR, so anything more often is I2C traffic in the sampling path for nothing.
+#if DL_BOARD_COSIME
+const uint32_t RTC_SYNC_INTERVAL_MS = 86400000UL;   // 24 h
+uint32_t rtc_last_sync_ms = 0;
+bool rtc_ever_synced = false;
+#endif
 
 struct CsvBuffer {
   char* buf;

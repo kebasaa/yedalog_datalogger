@@ -138,6 +138,62 @@ bool parse_cmd_int(const std::string& param, int& out){
 //
 //    /rest/settime/2026/7/31/13/45/9
 // ---------------------------------------------------------------------------
+#if DL_BOARD_COSIME
+// Hand over to the DS3231: arm Alarm1 `seconds` from now so it can switch the
+// board back on. Returns false, and arms nothing, if it cannot prove the alarm
+// will land in the future.
+//
+// That proof is the whole reason this is not a one-liner. An alarm in the past
+// never fires, and on this board "never fires" means the rail stays down and the
+// only way back is a human pressing the wake button - which is not a recovery
+// path for a logger in a field. So: re-read the clock AFTER arming and confirm
+// the target is still ahead of it. Arming takes I2C transactions, and a target
+// only a second or two out can pass a before-check and fail a after-check.
+bool dl_schedule_wake(uint32_t seconds) {
+  if (!ds3231_present) { dl_notify("No DS3231: cannot schedule a wake"); return false; }
+  if (seconds == 0)    { dl_notify("Wake interval of 0 refused"); return false; }
+  // Alarm1 matches a day of month, so it cannot express a target more than a
+  // month out, and near that boundary a short month silently swallows it.
+  if (seconds > 20UL * 86400UL) { dl_notify("Wake interval over 20 days refused"); return false; }
+
+  uint32_t now = 0;
+  if (!rtc.read(now)) { dl_notify("DS3231 has no valid time: cannot schedule a wake"); return false; }
+  uint32_t target = now + seconds;
+  if (!rtc.arm_alarm(target)) { dl_notify("DS3231 refused the alarm"); return false; }
+
+  uint32_t after = 0;
+  if (!rtc.read(after) || (int32_t)(target - after) <= 0) {
+    dl_notify("Alarm did not land in the future - NOT handing over");
+    return false;
+  }
+  char when[24];
+  format_utc_timestamp(target, when, sizeof(when));
+  dl_notify("Wake armed for %s UTC", when);
+  return true;
+}
+
+// Arm the wake, then let go of the latch. The board removes its own power here,
+// so this function does not return on battery.
+//
+// Deliberately NOT called from any timer. Automatic sleep is milestone 5; today
+// this exists so the handover can be exercised on the bench without the board
+// putting itself to sleep behind anyone's back. When milestone 5 arrives it gets
+// exactly one new caller.
+void dl_power_off(uint32_t seconds) {
+  if (!dl_schedule_wake(seconds)) {
+    dl_notify("Staying awake: nothing would have woken us");
+    return;
+  }
+  Serial.flush();
+  digitalWrite(DL_PIN_LATCH, DL_LATCH_ACTIVE == HIGH ? LOW : HIGH);
+  // On USB the DevKitC's own regulator keeps the module alive and the latch is
+  // not in control, so this is reached and means nothing. On battery it is not.
+  delay(2000);
+  dl_notify("Still alive - latch did not cut power (running on USB?)");
+}
+#endif
+
+
 uint32_t settime_cmd(std::vector<std::string> vs) {
   if(vs.size() < 6){
     dl_notify("settime needs year/month/day/hour/minute/second in UTC");
@@ -202,6 +258,25 @@ uint32_t settime_cmd(std::vector<std::string> vs) {
   dl_notify("Clock set to %s UTC. Logging started", when);
   return H4_CMD_OK;
 }
+
+#if DL_BOARD_COSIME
+// setwake/<seconds> - arm the DS3231 to wake the board, WITHOUT powering off.
+// Lets the handover be verified (does A1F set at the right moment?) separately
+// from the thing that makes a mistake expensive.
+uint32_t setwake_cmd(std::vector<std::string> vs) {
+  if (vs.size() < 1) { dl_notify("setwake needs a number of seconds"); return H4_CMD_TOO_FEW_PARAMS; }
+  uint32_t seconds = (uint32_t)atol(vs[0].c_str());
+  return dl_schedule_wake(seconds) ? H4_CMD_OK : H4_CMD_PAYLOAD_FORMAT;
+}
+
+// poweroff/<seconds> - arm the wake, then release the latch and die.
+// Manual only. Nothing calls dl_power_off() on a timer; see the note there.
+uint32_t poweroff_cmd(std::vector<std::string> vs) {
+  if (vs.size() < 1) { dl_notify("poweroff needs the seconds to sleep for"); return H4_CMD_TOO_FEW_PARAMS; }
+  dl_power_off((uint32_t)atol(vs[0].c_str()));
+  return H4_CMD_OK;
+}
+#endif
 
 void save_calibration_coefficients(void);
 void cal_session_commit(const char* reason);

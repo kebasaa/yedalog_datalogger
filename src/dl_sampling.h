@@ -298,6 +298,30 @@ void processDataBuffered(void){
 #endif
 
 #if USE_SEN0465
+#if DL_BOARD_COSIME
+  // Safety net for a warm-up that outlasts the boot probe. Without it an instance
+  // that missed the bound stays NAN until an unrelated I2C error happens to fire
+  // recoverI2C() - which is how this sensor used to come online at all.
+  //
+  // dl_i2c_apply_limits() is NOT optional here: SEN0465::init() -> sen.begin()
+  // calls Wire.begin() internally, which resets the clock-stretch bound to the
+  // 150 ms core default. recoverI2C() (dl_core.h) re-applies it for exactly this
+  // reason; skipping it would silently un-bound the SCD-30's stretching mid-run.
+  if (sen_reprobe_rounds < SEN_REPROBE_MAX_ROUNDS &&
+      (uint32_t)(millis() - sen_last_reprobe_ms) >= SEN_REPROBE_MS) {
+    sen_last_reprobe_ms = millis();
+    bool missing = false, reinit = false;
+    for (size_t i = 0; i < SEN_COUNT; ++i) {
+      if (sen_sensors[i]->is_present()) continue;
+      missing = true;
+      if (sen_sensors[i]->init()) reinit = true;
+    }
+    if (reinit) dl_i2c_apply_limits();
+    // Count rounds only while something is still missing, so the budget is spent
+    // on warm-up and not on an empty connector we will never fill.
+    if (missing) sen_reprobe_rounds++;
+  }
+#endif
   for (size_t i = 0; i < SEN_COUNT; ++i) {
     int pos = i2c_bus_pos(sen_buses[i]);
     uint32_t t0 = millis();
