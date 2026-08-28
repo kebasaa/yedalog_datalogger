@@ -96,6 +96,13 @@ void h4setup(){
                                              // otherwise read "v"WS_VERSION as a
                                              // user-defined literal suffix
   boot_ms = millis();
+#if DL_BOARD_COSIME
+  // Keep the radio off until the WiFi button asks for it. _coreStart() consults
+  // this, and it is queued from a WiFi event that lands after h4setup() - "AP UP"
+  // has always printed below the init block, which is what makes here early
+  // enough. If that ordering ever changes, this needs to move before H4 starts.
+  h4wifi.apManual = true;
+#endif
 #if defined(ARDUINO_ARCH_ESP8266)
   boot_id = ESP.getChipId() ^ micros();
   sanitize_csv_text(ESP.getResetReason(), reset_reason_buf, sizeof(reset_reason_buf));
@@ -131,6 +138,9 @@ void h4setup(){
 #if DL_BOARD_COSIME
   h4p.addCmd("setwake", 0, 0, setwake_cmd);
   h4p.addCmd("poweroff", 0, 0, poweroff_cmd);
+  h4p.addCmd("gpsnow", 0, 0, gpsnow_cmd);
+  h4p.addCmd("gpsevery", 0, 0, gpsevery_cmd);
+  h4p.addCmd("setlog", 0, 0, setlog_cmd);
 #endif
 
   // Non-i2c devices
@@ -395,6 +405,15 @@ Serial.print(F("- MicroSD:                  "));
   // Only poll a GPS that answered. Otherwise re-probe slowly instead: a unit whose
   // GPS is slow to power up, or plugged in later, still gets found, without paying
   // an absent-device I2C timeout four times a second in the meantime.
+#if DL_BOARD_COSIME
+  // Windowed rather than continuous. dl_gps_window_open() owns the poll timer and
+  // closes the window on the first fresh, sane fix - so an always-on board still
+  // gets its time and position promptly, then stops paying 4 Hz of I2C traffic
+  // and loop time for a receiver that has already answered.
+  auto gps_start_polling = [](){ dl_gps_window_open(); };
+#else
+  // Drain the GPS FIFO in bounded slices. This keeps Wi-Fi, the web UI and the
+  // sensor sampler responsive even when the GPS delivers a burst of NMEA data.
   auto gps_start_polling = [](){
     if (gps_poll_timer) return;
     gps_poll_timer = h4.every(GPS_POLL_INTERVAL_MS, [](){
@@ -404,6 +423,7 @@ Serial.print(F("- MicroSD:                  "));
       if (gps.pollTimedOut()) gps_poll_timeout_count++;
     });
   };
+#endif
 
   if (gps_present) {
     gps_start_polling();
@@ -419,6 +439,33 @@ Serial.print(F("- MicroSD:                  "));
       gps_start_polling();
     });
   }
+#endif
+
+#if DL_BOARD_COSIME
+  // --- User LED and the WiFi button ----------------------------------------
+  //
+  // The AP does not come up on its own: h4wifi.apManual was set before H4
+  // started, so the radio stays off until somebody asks for it. That is what a
+  // battery logger wants, and it is only safe to cycle the AP at all because the
+  // captive-portal DNS is now a raw lwIP responder - the old AsyncUDP path
+  // deadlocked the tcpip thread on exactly this start/stop route.
+  dl_led_update();
+
+  // H4 owns the debouncing, as asked. The pin object filters the bounce; we
+  // sample its already-debounced logical level and do the click classification,
+  // because H4Plugins has no multi-click primitive.
+  dl_btn = new h4pDebounced(DL_PIN_BUTTON, INPUT, ACTIVE_LOW, DL_BTN_DEBOUNCE_MS);
+  h4.every(20, [](){ dl_button_poll(); });
+
+  // Drop the AP again once nobody has been connected for a while.
+  h4.every(5000, [](){
+    if (!h4wifi.apIsUp()) return;
+    if (WiFi.softAPgetStationNum() > 0) { dl_wifi_last_station_ms = millis(); return; }
+    if ((uint32_t)(millis() - dl_wifi_last_station_ms) >= DL_WIFI_IDLE_MS) {
+      dl_notify("No clients - switching WiFi off");
+      dl_wifi_set(false);
+    }
+  });
 #endif
 
   // --- TEMPORARY: access-point heartbeat -----------------------------------
@@ -505,7 +552,20 @@ Serial.print(F("- MicroSD:                  "));
   });
 
   // Set up regular measurements
+#if DL_BOARD_COSIME
+  // Runtime-settable on COSIME; MEASUREMENT_INTERVAL remains the default, so a
+  // board that has never been configured samples exactly as it always did.
+  {
+    uint32_t secs = h4_gvExists(DL_GV_LOG_SECS) ? (uint32_t)h4_gvGetInt(DL_GV_LOG_SECS)
+                                                : (uint32_t)MEASUREMENT_INTERVAL;
+    if (secs < 1 || secs > 86400) secs = MEASUREMENT_INTERVAL;
+    dl_log_interval_apply(secs);
+  }
+  dl_gps_schedule_apply(h4_gvExists(DL_GV_GPS_HOURS) ? (uint32_t)h4_gvGetInt(DL_GV_GPS_HOURS)
+                                                     : DL_GPS_HOURS_DEFAULT);
+#else
   h4.every(MEASUREMENT_INTERVAL * 1000, processData);
+#endif
 
   // Every minute, check all calibrations and fix if necessary. Skipped while a
   // calibration is in progress: it would otherwise overwrite values in between

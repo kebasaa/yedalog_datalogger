@@ -139,6 +139,235 @@ bool parse_cmd_int(const std::string& param, int& out){
 //    /rest/settime/2026/7/31/13/45/9
 // ---------------------------------------------------------------------------
 #if DL_BOARD_COSIME
+// --- User LED -------------------------------------------------------------
+// One LED, four things worth saying, so the highest-priority active state wins
+// and everything goes through here. Scattered flashX() calls would let two
+// subsystems fight over the pin, and clearing an error would leave it dark
+// rather than returning it to the code that should be showing.
+void dl_led_update() {
+  dl_led_state want = dl_led_error_on ? DL_LED_ERROR
+                    : dl_led_gps_on   ? DL_LED_GPS
+                    : dl_led_wifi_on  ? DL_LED_WIFI
+                                      : DL_LED_RUNNING;
+  if (dl_led_started && want == dl_led_current) return;   // don't restart a pattern
+  dl_led_current = want;
+  dl_led_started = true;
+  auto* wink = h4puncheckedcall<H4P_Signaller>(winkTag());
+  if (!wink) return;
+  wink->stopPin(DL_PIN_LED);
+  switch (want) {
+    case DL_LED_ERROR:   wink->flashMorse("...---...", DL_LED_MORSE_TIMEBASE, DL_PIN_LED, ACTIVE_HIGH); break;
+    case DL_LED_GPS:     digitalWrite(DL_PIN_LED, HIGH); break;   // solid while hunting a fix
+    case DL_LED_WIFI:    wink->flashPin(DL_LED_WIFI_PERIOD_MS, DL_PIN_LED, ACTIVE_HIGH); break;
+    default:             wink->flashPin(DL_LED_RUN_PERIOD_MS, DL_PIN_LED, ACTIVE_HIGH); break;
+  }
+}
+
+// --- WiFi on/off ----------------------------------------------------------
+void dl_wifi_set(bool on) {
+  if (on) {
+    if (h4wifi.apIsUp()) return;
+    dl_wifi_last_station_ms = millis();   // start the idle clock, not at zero
+    h4wifi.apUp();
+    dl_notify("WiFi on");
+  } else {
+    if (!h4wifi.apIsUp()) return;
+    h4wifi.apDown();
+    dl_notify("WiFi off");
+  }
+  dl_led_wifi_on = on;
+  dl_led_update();
+  // Every teardown logs, at IDF error level:
+  //   E (nnnnn) wifi_init_default: netstack cb reg failed with 12308
+  // It is noise, not a fault. Two full off/on cycles were exercised on hardware
+  // afterwards and the access point came back completely usable each time - a
+  // phone associated, took a DHCP lease and set the clock over the web UI on the
+  // SECOND cycle. Left unsuppressed deliberately: if repeated cycling ever does
+  // break the radio, this line is the first place to look, and hiding it would
+  // throw away the only clue.
+}
+
+// --- WiFi button gestures -------------------------------------------------
+// Named no-ops on purpose: the brief asked for double, triple and long press to
+// EXIST but stay unassigned, so giving one a job later is a one-line change here
+// rather than a redesign of the classifier.
+void dl_btn_single() {
+#if DL_DUTY_CYCLE
+  // The window only means anything duty-cycled: a wake measures, then waits this
+  // long for someone to ask for WiFi before handing back to the DS3231. On an
+  // always-on board there is nothing to hand back to, so enforcing it merely
+  // leaves the button dead for the rest of the run - which is exactly what it did
+  // on the bench, five minutes after boot.
+  if ((uint32_t)(millis() - boot_ms) > DL_WIFI_WINDOW_MS) {
+    dl_notify("WiFi button ignored - the %lu min window has closed",
+              (unsigned long)(DL_WIFI_WINDOW_MS / 60000));
+    return;
+  }
+#endif
+  dl_wifi_set(!h4wifi.apIsUp());
+}
+void dl_btn_double() { dl_notify("Button: double click (unassigned)"); }
+void dl_btn_triple() { dl_notify("Button: triple click (unassigned)"); }
+void dl_btn_long()   { dl_notify("Button: long press (unassigned)"); }
+
+// Classify from the debounced level. H4 owns the debouncing - this only counts
+// releases inside a window and watches for a hold, because H4Plugins has no
+// multi-click primitive and h4pMultifunctionButton hard-wires reboot/factory.
+// Debounce here rather than in H4's pin machine. Two separate reasons, both
+// established on hardware rather than from the docs:
+//
+//  1. h4pGPIO::logicalRead() returns _normalise(_r) - the RAW pin, normalised for
+//     sense. npSMOOTH sits in the publish pipeline, so a "debounced" pin object
+//     read this way is not debounced at all. The debounce only reaches code that
+//     consumes the flow/callback, which this classifier does not.
+//  2. _r is only updated by H4P_PinMachine::_run(), which svcUp() hooks into the
+//     loop - and require<>() (H4Service.h:332) clears H4PE_BOOT on a service it
+//     creates, so svcUp() never runs and _run() is never hooked. Observed: the
+//     pin was in h4pPinMap and was our own object, yet logicalRead() sat at 0
+//     through a six-second press while digitalRead() showed the pin low.
+//
+// So read the pin directly and require the level to be stable for
+// DL_BTN_DEBOUNCE_MS before believing it. The classification below is unchanged.
+static uint8_t  dl_btn_raw_last = 1;          // idle high (external pull-up)
+static uint32_t dl_btn_raw_since = 0;
+static bool     dl_btn_stable = false;        // debounced level, true = pressed
+
+void dl_button_poll() {
+  uint8_t raw = digitalRead(DL_PIN_BUTTON);
+  uint32_t now = millis();
+  if (raw != dl_btn_raw_last) { dl_btn_raw_last = raw; dl_btn_raw_since = now; }
+  else if ((uint32_t)(now - dl_btn_raw_since) >= DL_BTN_DEBOUNCE_MS) {
+    dl_btn_stable = (raw == LOW);             // active low
+  }
+  bool down = dl_btn_stable;
+
+  if (down && !dl_btn_was_down) {             // press
+    dl_btn_down_ms = millis();
+    dl_btn_long_fired = false;
+  } else if (down && !dl_btn_long_fired &&
+             (uint32_t)(millis() - dl_btn_down_ms) >= DL_BTN_LONG_MS) {
+    // Fire on the hold itself, not on release: a long press should feel like it
+    // happened when it happened.
+    dl_btn_long_fired = true;
+    dl_btn_clicks = 0;
+    if (dl_btn_multi_timer) { h4.cancel(dl_btn_multi_timer); dl_btn_multi_timer = nullptr; }
+    dl_btn_long();
+  } else if (!down && dl_btn_was_down) {      // release
+    if (dl_btn_long_fired) { dl_btn_was_down = down; return; }   // already dealt with
+    dl_btn_clicks++;
+    if (dl_btn_multi_timer) h4.cancel(dl_btn_multi_timer);
+    dl_btn_multi_timer = h4.once(DL_BTN_MULTI_GAP_MS, [](){
+      dl_btn_multi_timer = nullptr;
+      uint8_t n = dl_btn_clicks;
+      dl_btn_clicks = 0;
+      if      (n == 1) dl_btn_single();
+      else if (n == 2) dl_btn_double();
+      else if (n >= 3) dl_btn_triple();
+    });
+  }
+  dl_btn_was_down = down;
+}
+
+// --- GPS fix windows ------------------------------------------------------
+// Open a window: start polling and light the LED solid until a fix arrives or
+// the window times out. Closing it stops the polling, NOT the receiver - the FET
+// stays on for the reasons in initVariant().
+void dl_gps_window_close(const char* why) {
+  if (!gps_window_open) return;
+  gps_window_open = false;
+  if (gps_window_timer) { h4.cancel(gps_window_timer); gps_window_timer = nullptr; }
+#if USE_GPS
+  if (gps_poll_timer) { h4.cancel(gps_poll_timer); gps_poll_timer = nullptr; }
+#endif
+  dl_led_gps_on = false;
+  dl_led_update();
+  dl_notify("GPS window closed (%s)", why);
+}
+
+void dl_gps_window_open() {
+#if USE_GPS
+  if (gps_window_open) { dl_notify("GPS window already open"); return; }
+  if (!gps_present) {
+    // Worth saying rather than silently succeeding: the button did nothing.
+    dl_notify("No GPS detected - nothing to listen to");
+    return;
+  }
+  gps_window_open = true;
+  gps_window_start_ms = millis();
+  dl_led_gps_on = true;
+  dl_led_update();
+  dl_notify("GPS window open - hunting a fix");
+  if (!gps_poll_timer) {
+    gps_poll_timer = h4.every(GPS_POLL_INTERVAL_MS, [](){
+      if (gps_quarantine_active) return;
+      uint32_t chars = gps.update_values(GPS_SLICE_MAX_MS, GPS_SLICE_MAX_CHARS);
+      gps_chars_since_sample += chars;
+      if (gps.pollTimedOut()) gps_poll_timeout_count++;
+      // A fresh, sane fix is the window's whole purpose. calculated_timestamp_epoch()
+      // has already disciplined the DS3231 by the time we see this.
+      if (isGPSTimeFresh() && isGPSTimeSane(millis())) dl_gps_window_close("fix acquired");
+    });
+  }
+  gps_window_timer = h4.once(DL_GPS_WINDOW_MAX_MS, [](){
+    gps_window_timer = nullptr;
+    dl_gps_window_close("timed out");
+  });
+#else
+  dl_notify("GPS support is not compiled in");
+#endif
+}
+
+// gpsnow - the "Get GPS now" button, and a console command by the same name.
+uint32_t gpsnow_cmd(std::vector<std::string> vs) {
+  (void)vs;
+  dl_gps_window_open();
+  return H4_CMD_OK;
+}
+
+// gpsevery/<hours> - 0 disables scheduled windows entirely.
+void dl_gps_schedule_apply(uint32_t hours) {
+  if (gps_schedule_timer) { h4.cancel(gps_schedule_timer); gps_schedule_timer = nullptr; }
+  if (!hours) { dl_notify("Scheduled GPS windows disabled"); return; }
+  gps_schedule_timer = h4.every(hours * 3600000UL, [](){ dl_gps_window_open(); });
+  dl_notify("GPS window every %lu h", (unsigned long)hours);
+}
+
+uint32_t gpsevery_cmd(std::vector<std::string> vs) {
+  if (vs.size() < 1) { dl_notify("gpsevery needs a number of hours (0 = never)"); return H4_CMD_TOO_FEW_PARAMS; }
+  uint32_t hours = (uint32_t)atol(vs[0].c_str());
+  if (hours > 168) { dl_notify("gpsevery capped at 168 h"); return H4_CMD_PAYLOAD_FORMAT; }
+  h4_gvSetInt(DL_GV_GPS_HOURS, (int)hours, true);
+  dl_gps_schedule_apply(hours);
+  return H4_CMD_OK;
+}
+
+// --- Logging interval -----------------------------------------------------
+// Defined in dl_sampling.h, which is included after this file.
+void processData(void);
+
+void dl_log_interval_apply(uint32_t seconds) {
+  log_interval_s = seconds;
+  if (sample_timer) h4.cancel(sample_timer);
+  sample_timer = h4.every(log_interval_s * 1000UL, processData);
+  // Say which mode this implies. A logger that quietly stopped sleeping because
+  // somebody typed a small number is a support call nobody can diagnose.
+  if (log_interval_s < DL_ALWAYS_ON_BELOW_S)
+    dl_notify("Logging every %lu s - ALWAYS ON (below the %lu s handover threshold)",
+              (unsigned long)log_interval_s, (unsigned long)DL_ALWAYS_ON_BELOW_S);
+  else
+    dl_notify("Logging every %lu s - eligible for DS3231 handover",
+              (unsigned long)log_interval_s);
+}
+
+uint32_t setlog_cmd(std::vector<std::string> vs) {
+  if (vs.size() < 1) { dl_notify("setlog needs a number of seconds"); return H4_CMD_TOO_FEW_PARAMS; }
+  uint32_t seconds = (uint32_t)atol(vs[0].c_str());
+  if (seconds < 1 || seconds > 86400) { dl_notify("setlog takes 1..86400 seconds"); return H4_CMD_PAYLOAD_FORMAT; }
+  h4_gvSetInt(DL_GV_LOG_SECS, (int)seconds, true);
+  dl_log_interval_apply(seconds);
+  return H4_CMD_OK;
+}
+
 // Hand over to the DS3231: arm Alarm1 `seconds` from now so it can switch the
 // board back on. Returns false, and arms nothing, if it cannot prove the alarm
 // will land in the future.

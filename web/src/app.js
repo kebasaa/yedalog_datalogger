@@ -301,6 +301,21 @@ function renderStatus(s) {
     if ('pwr' in s) {
       power.push(['External power', s.pwr === 1 ? 'connected' : '—']);
     }
+    /* Scheduling hardware is board-specific, so the tab only appears when the
+       logger actually reports it. One page serves both boards. The fields are
+       only refilled while the user is not editing them, or typing would fight
+       the status poll. */
+    if (s.sched) {
+      var tab = $('tab-sched');
+      if (tab) tab.hidden = false;
+      if (document.activeElement !== $('sched-log')) $('sched-log').value = s.sched.log;
+      if (document.activeElement !== $('sched-gps')) $('sched-gps').value = s.sched.gpsh;
+      $('sched-hint').textContent =
+        (s.sched.alwayson
+          ? 'Always on: this interval is too short to hand over to the clock.'
+          : 'Eligible to sleep between samples once duty cycling is enabled.')
+        + (s.sched.gpswin ? ' GPS window is open.' : '');
+    }
     out.push(card('Battery', power));
   }
 
@@ -461,6 +476,29 @@ function initCal() {
       if (!args) return;
       var p = run(args);
       if (e[2]) p.then(loadCal);
+    });
+  });
+
+  /* Scheduling. Same table-driven shape as above. Every reply goes through run(),
+     so a press that achieves nothing still says so on screen. */
+  [
+    ['sched-log-set', function () {
+      var v = $('sched-log').value;
+      if (v === '') { toast('Enter a logging interval first'); return null; }
+      return ['setlog', v];
+    }],
+    ['sched-gps-set', function () {
+      var v = $('sched-gps').value;
+      if (v === '') { toast('Enter a GPS interval first'); return null; }
+      return ['gpsevery', v];
+    }],
+    ['sched-gps-now', function () { return ['gpsnow']; }]
+  ].forEach(function (e) {
+    var el = $(e[0]);
+    if (!el) return;
+    el.addEventListener('click', function () {
+      var args = e[1]();
+      if (args) run(args);
     });
   });
 

@@ -22,6 +22,7 @@
 <nav id="tabs" role="tablist">
   <button role="tab" data-tab="status" aria-selected="true">Status</button>
   <button role="tab" data-tab="cal" aria-selected="false">Calibration</button>
+  <button id="tab-sched" role="tab" data-tab="sched" aria-selected="false" hidden>Scheduling</button>
   <button role="tab" data-tab="wifi" aria-selected="false">WiFi</button>
   <button role="tab" data-tab="console" aria-selected="false">Console</button>
 </nav>
@@ -83,6 +84,26 @@
       <div class="row">
         <button id="cal-refresh" type="button">Refresh</button>
         <button id="cal-reset" class="danger" type="button">Reset all</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Boards with no scheduling hardware never send status.sched, so this stays
+       hidden and costs the ESP8266 only these few bytes of markup. -->
+  <section id="p-sched" class="panel" role="tabpanel" hidden>
+    <div class="card">
+      <h2>Scheduling</h2>
+      <p class="note" id="sched-hint"></p>
+      <div class="row">
+        <label>Log every <input id="sched-log" type="number" min="1" max="86400" step="1"> s</label>
+        <button id="sched-log-set" type="button">Apply</button>
+      </div>
+      <div class="row">
+        <label>GPS window every <input id="sched-gps" type="number" min="0" max="168" step="1"> h</label>
+        <button id="sched-gps-set" type="button">Apply</button>
+      </div>
+      <div class="row">
+        <button id="sched-gps-now" class="primary" type="button">Get GPS now</button>
       </div>
     </div>
   </section>

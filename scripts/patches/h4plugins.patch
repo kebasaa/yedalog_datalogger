@@ -107,10 +107,75 @@ index a13b9e9..1f96013 100644
      sort(unsorted.begin(),unsorted.end());
      for(auto const& s:unsorted) { reply(CSTR(s)); }
 diff --git a/src/H4P_WiFi.cpp b/src/H4P_WiFi.cpp
-index 2a591ac..6866843 100644
+index 2a591ac..358bff8 100644
 --- a/src/H4P_WiFi.cpp
 +++ b/src/H4P_WiFi.cpp
-@@ -277,6 +277,27 @@ void H4P_WiFi::_gotIP(){
+@@ -207,8 +207,64 @@ void H4P_WiFi::_checkStatus()
+ 
+ }
+ #endif
++#if H4P_USE_WIFI_AP
++// H4HARDEN:ap_runtime_control Extracted verbatim from _gotIP(), which was the
++// only place an access point was ever torn down. Idempotent: _dns53 doubles as
++// the "AP is up" flag everywhere else in this file, so a second call is a no-op.
++void H4P_WiFi::_stopAP(){
++    if(!_apUp) return;
++    _apUp=false;
++    extern H4_TIMER apDnsTimer;
++    h4.cancel(apDnsTimer);
++    apDnsTimer=nullptr;
++#if defined(ARDUINO_ARCH_ESP32)
++    // The ESP32 captive-portal responder is a raw lwIP pcb, not part of _dns53,
++    // so deleting the DNSServer does not release port 53.
++    extern void h4pDnsStop();
++    h4pDnsStop();
++#endif
++    _stopScan();
++#if defined(ARDUINO_ARCH_ESP32)
++    // DO NOT delete _dns53 here. ~DNSServer() destroys its AsyncUDP, whose
++    // destructor calls raw udp_recv()/udp_remove() from whatever task we happen
++    // to be on - and those assert if the lwIP core lock is not held:
++    //
++    //   assert failed: udp_recv udp.c:1175 (Required to lock TCPIP core functionality!)
++    //
++    // Observed the moment the WiFi button was pressed a second time. It cannot be
++    // fixed by taking the lock either: the same destructor calls close(), which
++    // goes through tcpip_api_call and would re-take a non-recursive lock. And it
++    // cannot be deferred to the tcpip thread, for the same reason.
++    //
++    // On this board the object is inert anyway - the captive portal is the raw
++    // lwIP responder in H4P_WiFiAP.cpp, and _dns53->start() is never called, so
++    // its AsyncUDP never even allocates a pcb. Keeping one allocation alive for
++    // the life of the board is the cheap, safe answer; _apUp is the real flag.
++#else
++    delete _dns53;
++    _dns53=nullptr;
++#endif
++    _apconfig=false;
++}
++
++void H4P_WiFi::apUp(){ _startAP(); }   // _startAP() guards on _apUp itself
++
++void H4P_WiFi::apDown(){
++    _stopAP();
++#if defined(ARDUINO_ARCH_ESP32)
++    WiFi.softAPdisconnect(true);
++#else
++    WiFi.softAPdisconnect(true);
++#endif
++}
++#endif
++
+ void H4P_WiFi::_coreStart(){
+ #if H4P_USE_WIFI_AP
++    // apManual: leave the radio off at boot and wait to be asked. Without this
++    // the AP comes up on every boot, which is wrong for a battery logger that
++    // only wants it when somebody is standing in front of it.
++    if(apManual) return;
+     if(!_dns53){
+         if(_cannotConnectSTA()) _startAP();
+         else HAL_WIFI_startSTA();
+@@ -277,6 +333,13 @@ void H4P_WiFi::_gotIP(){
          QLOG("Prevents fake gotIP event");
          return;
      }
@@ -119,26 +184,12 @@ index 2a591ac..6866843 100644
 +    // whoever is connected to it. Upstream leaks the DNSServer and leaves the
 +    // 500ms DNS pump and the 5s scan running for the rest of the session.
 +#if H4P_USE_WIFI_AP
-+    if(_dns53){
-+        extern H4_TIMER apDnsTimer;
-+        h4.cancel(apDnsTimer);
-+        apDnsTimer=nullptr;
-+#if defined(ARDUINO_ARCH_ESP32)
-+        // The ESP32 captive-portal responder is a raw lwIP pcb, not part
-+        // of _dns53, so deleting the DNSServer does not release port 53.
-+        extern void h4pDnsStop();
-+        h4pDnsStop();
-+#endif
-+        _stopScan();
-+        delete _dns53;
-+        _dns53=nullptr;
-+        _apconfig=false;
-+    }
++    _stopAP();
 +#endif
  
      h4p[ipTag()]=WiFi.localIP().toString().c_str();
      h4p[ssidTag()]=CSTR(WiFi.SSID());
-@@ -377,8 +398,39 @@ void H4P_WiFi::_init(){
+@@ -377,8 +440,43 @@ void H4P_WiFi::_init(){
  
  void H4P_WiFi::_lostIP(){
      h4.cancelSingleton(H4P_TRID_HOTA);
@@ -172,14 +223,18 @@ index 2a591ac..6866843 100644
 +    // H4::add - sizeof(task) is exactly 120. The queue growing also reallocs its
 +    // own task* vector past the H4_Q_CAPACITY 10 hint, asking for a second
 +    // contiguous block at the same instant.
-+    if(!_dns53) h4.once(30000,[this](){ if (!_connected && !_dns53) _startAP(); });
++    // H4HARDEN:ap_manual_retry This 30s one-shot is what actually brought the
++    // access point up on a board that had asked for it to stay off - apManual
++    // stops _coreStart(), but nothing stopped this. Observed as an AP appearing
++    // ~20s after every boot with no button pressed.
++    if(!apManual && !_apUp) h4.once(30000,[this](){ if (!_connected && !apManual && !_apUp) _startAP(); });
 +#else
      _stopWebserver();
 +#endif
      if (_connected) {
          _connected = false;
  #if H4P_BLE_AVAILABLE
-@@ -395,13 +447,130 @@ uint32_t H4P_WiFi::_msg(std::vector<std::string> vs){
+@@ -395,13 +493,130 @@ uint32_t H4P_WiFi::_msg(std::vector<std::string> vs){
  }
  
  void H4P_WiFi::_rest(H4AW_HTTPHandler* handler){
@@ -311,7 +366,7 @@ index 2a591ac..6866843 100644
  	},nullptr,H4P_TRID_REST);
  }
  
-@@ -410,16 +579,78 @@ std::string H4P_WiFi::_execute(const std::string &msg)
+@@ -410,16 +625,78 @@ std::string H4P_WiFi::_execute(const std::string &msg)
      std::string err="";
      uint32_t res=h4puncheckedcall<H4P_SerialCmd>(cmdTag())->_simulatePayload(msg,wifiTag());
      err=h4pGetErrorMessage(res);
@@ -393,12 +448,11 @@ index 2a591ac..6866843 100644
  	return j;
  }
  
-@@ -468,8 +699,109 @@ void H4P_WiFi::_signalBad(){
+@@ -468,8 +745,109 @@ void H4P_WiFi::_signalBad(){
  
  void H4P_WiFi::_startWebserver(){
  	reset();
 -    _heap_alloc=10000;
--
 +    // H4HARDEN:webserver_heap_estimate 10000 is the figure from H4AsyncTCP's TLS
 +    // example, and TLS is what needs it: this build forces H4P_SECURE 0 on the
 +    // ESP8266, and the largest thing it serves is a ~5 KB gzipped file sent
@@ -491,7 +545,7 @@ index 2a591ac..6866843 100644
 +    // came from. It is not comfortable - serving still costs ~2000 - which is why
 +    // the page now answers a reload with 304 instead of resending 9 KB.
 +    _heap_alloc=1600;
-+
+ 
 +// H4HARDEN:ws_optional The stock websocket dashboard. A project serving its own
 +// UI never opens /ws, but the handler is still allocated, still registered as a
 +// route, and still keeps the h4pUserItems widget list alive for a client that
@@ -505,7 +559,7 @@ index 2a591ac..6866843 100644
      _ws=new H4AW_HTTPHandlerWS("/ws");
      _ws->onOpen([this](H4AW_WebsocketClient* skt){
          h4.queueFunction([skt, this]{ 
-@@ -522,16 +854,37 @@ void H4P_WiFi::_startWebserver(){
+@@ -522,16 +900,37 @@ void H4P_WiFi::_startWebserver(){
      _ws->onTextMessage([this](H4AW_WebsocketClient* skt,const std::string& msg)
      {
          XLOG("onTextMessage %s", msg.c_str());
@@ -544,7 +598,7 @@ index 2a591ac..6866843 100644
  
  	on("/rest",HTTP_GET,[this](H4AW_HTTPHandler* handler){ _rest(handler); });
  
-@@ -582,7 +935,10 @@ void H4P_WiFi::change(std::string ssid,std::string psk){ // add device / name?
+@@ -582,7 +981,10 @@ void H4P_WiFi::change(std::string ssid,std::string psk){ // add device / name?
      h4p[pskTag()]=psk;
      h4p[ssidTag()]=ssid;
      _restart();
@@ -557,7 +611,7 @@ index 2a591ac..6866843 100644
  #endif
  }
 diff --git a/src/H4P_WiFi.h b/src/H4P_WiFi.h
-index 84ad679..37bb9a5 100644
+index 84ad679..df6aaa5 100644
 --- a/src/H4P_WiFi.h
 +++ b/src/H4P_WiFi.h
 @@ -53,7 +53,11 @@ class H4P_WiFi: public H4Service, public H4AsyncWebServer {
@@ -573,7 +627,30 @@ index 84ad679..37bb9a5 100644
              H4AT_NVP_MAP        _lookup = {
                  {"device", h4p[deviceTag()]}};
  
-@@ -165,7 +169,82 @@ class H4P_WiFi: public H4Service, public H4AsyncWebServer {
+@@ -113,6 +117,22 @@ class H4P_WiFi: public H4Service, public H4AsyncWebServer {
+ 
+ #if H4P_USE_WIFI_AP
+                 void            _startAP();
++                // H4HARDEN:ap_runtime_control Everything below is already in a
++                // public: section, so no access juggling here.
++                //
++                // Tear the AP down as a unit. Upstream only ever did this inline
++                // inside _gotIP(), so there was no way to stop an access point
++                // except by joining a station - useless on a board whose radio
++                // is meant to be off until someone presses a button.
++                void            _stopAP();
++                void            apUp();
++                void            apDown();   // safe when already down
++                bool            apIsUp(){ return _apUp; }
++                // The AP-up flag, separate from _dns53. On ESP32 the DNSServer
++                // object outlives the access point on purpose - see _stopAP().
++                bool            _apUp = false;
++                // When true, _coreStart() does NOT bring the AP up on its own.
++                bool            apManual = false;
+                 bool            _apconfig=false;
+         H4P_WiFi(const std::string& device=""): 
+             H4Service(wifiTag(),H4PE_FACTORY | H4PE_VIEWERS | H4PE_GPIO | H4PE_GVCHANGE | H4PE_UIADD | H4PE_UISYNC | H4PE_UIMSG | H4PE_BLESINIT),
+@@ -165,7 +185,82 @@ class H4P_WiFi: public H4Service, public H4AsyncWebServer {
                  }
  //          syscall only        
          virtual void            _init() override;
@@ -658,7 +735,7 @@ index 84ad679..37bb9a5 100644
                  void            _sendWS(const std::string& type,const std::string& msg);
                  void            _sendSocket(H4AW_WebsocketClient* skt, const std::string& type, const std::string& msg);
 diff --git a/src/H4P_WiFiAP.cpp b/src/H4P_WiFiAP.cpp
-index 6885b64..cc87cbb 100644
+index 6885b64..6d31ed4 100644
 --- a/src/H4P_WiFiAP.cpp
 +++ b/src/H4P_WiFiAP.cpp
 @@ -12,12 +12,149 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
@@ -1493,17 +1570,21 @@ index 6885b64..cc87cbb 100644
  #endif
  
  #if H4P_USE_WIFI_AP
-@@ -91,6 +808,8 @@ void H4P_WiFi::_apViewers() {
+@@ -91,23 +808,81 @@ void H4P_WiFi::_apViewers() {
      _uiAdd(GoTag(),H4P_UI_IMGBTN,"o");
  }
  void H4P_WiFi::_startAP(){
-+    // H4HARDEN:ap_start_once
-+    if(_dns53) return;
++    // H4HARDEN:ap_start_once Guarded on _apUp, not on _dns53. On ESP32 the
++    // DNSServer object is allocated once and then kept forever (see _stopAP),
++    // so a non-null _dns53 no longer means "the AP is already up".
++    if(_apUp) return;
++    _apUp = true;
      h4p.gvSetInt(GoTag(),0,false);
      _apconfig = true;
  
-@@ -98,16 +817,69 @@ void H4P_WiFi::_startAP(){
-     _dns53=new DNSServer;
+     H4P_Signaller::signal(H4P_SIG_MORSE,"-    ,250");
+-    _dns53=new DNSServer;
++    if(!_dns53) _dns53=new DNSServer;
  
      HAL_WIFI_disconnect();
 -    
@@ -1579,3 +1660,22 @@ index 6885b64..cc87cbb 100644
 -#endif
 \ No newline at end of file
 +#endif
+diff --git a/src/config_plugins.h b/src/config_plugins.h
+index 487d9f2..2efc004 100644
+--- a/src/config_plugins.h
++++ b/src/config_plugins.h
+@@ -120,7 +120,14 @@ enum H4P_UILED_COLOR {
+ };
+ 
+ #ifdef LED_BUILTIN
++    // H4HARDEN:led_pin_overridable Was an unconditional #define, so a -D on the
++    // build line was redefined right back to LED_BUILTIN and the signaller stayed
++    // pointed at a pin the board may not use. On the ESP32-S3 DevKitC that is the
++    // addressable RGB part, which does nothing when driven as a plain output -
++    // which is why the LED had never once flashed on the COSIME board.
++    #ifndef H4P_ASSUMED_LED
+     #define H4P_ASSUMED_LED      LED_BUILTIN
++    #endif
+ #ifdef ARDUINO_ARCH_ESP8266
+     #define H4P_ASSUMED_SENSE     ACTIVE_LOW
+ #else

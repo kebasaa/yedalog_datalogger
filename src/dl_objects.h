@@ -93,6 +93,77 @@ bool ds3231_present = false;
 // Set from A1F at boot, before it is cleared: true means the alarm woke us,
 // false means the wake button or a cold power-on did. Reported, not acted on.
 bool woke_on_alarm = false;
+
+// --- User LED (GPIO2) -------------------------------------------------------
+// One LED, several things worth saying, so they are ranked and the highest
+// active state wins. Driven through one dl_led_update() rather than scattered
+// flash calls, so two subsystems cannot fight over it and clearing an error
+// returns to the right code instead of to darkness.
+enum dl_led_state : uint8_t {
+  DL_LED_RUNNING = 0,   // slow blink - alive, logging
+  DL_LED_WIFI    = 1,   // faster blink - AP is up
+  DL_LED_GPS     = 2,   // solid - GPS fix window open
+  DL_LED_ERROR   = 3    // morse SOS - something is wrong
+};
+bool dl_led_wifi_on  = false;
+bool dl_led_gps_on   = false;
+bool dl_led_error_on = false;
+dl_led_state dl_led_current = DL_LED_RUNNING;
+bool dl_led_started = false;
+const uint32_t DL_LED_RUN_PERIOD_MS  = 2000;   // slow
+const uint32_t DL_LED_WIFI_PERIOD_MS = 400;    // noticeably faster
+const uint32_t DL_LED_MORSE_TIMEBASE = 150;
+
+// --- WiFi button (SW3, GPIO21) ----------------------------------------------
+// H4 debounces the pin; the click classification is ours, because H4Plugins has
+// no multi-click primitive and h4pMultifunctionButton hard-wires reboot/factory.
+const uint32_t DL_BTN_DEBOUNCE_MS   = 25;
+const uint32_t DL_BTN_MULTI_GAP_MS  = 400;   // window to collect further clicks
+const uint32_t DL_BTN_LONG_MS       = 1000;  // held this long = long press
+uint8_t  dl_btn_clicks       = 0;
+uint32_t dl_btn_down_ms      = 0;
+bool     dl_btn_long_fired   = false;
+bool     dl_btn_was_down     = false;
+H4_TIMER dl_btn_multi_timer  = nullptr;
+h4pDebounced* dl_btn         = nullptr;
+
+// The window during which a WiFi button press is honoured. Runs from boot: SW2
+// reaches no GPIO, so there is no way to tell a button wake from an alarm wake,
+// and with nothing sleeping yet it makes no difference.
+const uint32_t DL_WIFI_WINDOW_MS = 300000;   // 5 minutes
+// Grace period with zero stations before the AP is dropped again. Must exceed
+// the time a phone takes to associate AND load the page, or the radio goes down
+// just as somebody connects.
+const uint32_t DL_WIFI_IDLE_MS = 120000;
+uint32_t dl_wifi_last_station_ms = 0;
+
+// --- GPS scheduling ---------------------------------------------------------
+// The FET is held on permanently (see initVariant), so a "window" governs when we
+// LISTEN, not when the receiver is powered. That still buys back the loop time
+// and I2C traffic of the 4 Hz poll; it does not buy back GPS power, which needs
+// the high-side respin.
+const char* const DL_GV_GPS_HOURS = "gps_hours";   // persisted, 0 = never
+const char* const DL_GV_LOG_SECS  = "log_secs";    // persisted logging interval
+const uint32_t DL_GPS_HOURS_DEFAULT   = 24;
+const uint32_t DL_GPS_WINDOW_MAX_MS   = 300000;    // give up on a fix after 5 min
+bool     gps_window_open   = false;
+uint32_t gps_window_start_ms = 0;
+H4_TIMER gps_window_timer  = nullptr;
+H4_TIMER gps_schedule_timer = nullptr;
+
+// --- Logging interval -------------------------------------------------------
+// Runtime-settable; MEASUREMENT_INTERVAL stays the compile-time default so an
+// unconfigured board behaves exactly as it always has.
+//
+// Below the threshold the board must never hand over to the DS3231: a wake cycle
+// shorter than the boot it needs could not complete, and the alarm's resolution
+// is one second so there is no margin to borrow. MEASURED: boot to "sampling can
+// start" is 1.93 s on this hardware with SEN0465_BUSES declaring an unpopulated
+// channel (~0.9 s of that is the probe timeout for the absent one). Plus the
+// half-second margin asked for, rounded up to a whole second.
+const uint32_t DL_ALWAYS_ON_BELOW_S = 3;
+uint32_t log_interval_s = MEASUREMENT_INTERVAL;
+H4_TIMER sample_timer = nullptr;
 #endif
 
 // --- Multiplexer sensors ----------------------------------------------------
