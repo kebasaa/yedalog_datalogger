@@ -155,6 +155,11 @@ bool DS3231::read_registers(uint8_t& control, uint8_t& status) {
   return rd(REG_STATUS, &status, 1);
 }
 
+bool DS3231::read_raw(uint8_t time[7], uint8_t alarm1[4]) {
+  if (!rd(REG_TIME, time, 7)) return false;
+  return rd(REG_ALARM1, alarm1, 4);
+}
+
 bool DS3231::read_alarm(uint32_t& epoch) {
   uint32_t now = 0;
   if (!read(now)) return false;           // no trusted clock, nothing to compare to

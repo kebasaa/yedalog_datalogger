@@ -167,6 +167,37 @@ const uint32_t DL_DUTY_FIRST_SAMPLE_MS = 3000;
 // the check about two seconds after its alarm; this is generous against a slow
 // boot without being wide enough to mistake an old flag for a fresh one.
 const uint32_t DL_ALARM_RECENT_S = 60;
+
+// First-boot / set-device mode. A logger with no usable clock cannot log and
+// cannot sleep, and with the radio off by default it cannot be reached either -
+// so pressing the wake button on an unconfigured board used to leave a person
+// standing in front of something with no way in short of a USB cable. In setup
+// mode the AP comes up on its own and stays up until the clock is set.
+bool dl_setup_mode = false;
+// How long after h4setup() to raise the AP in setup mode. Long enough for H4's
+// WiFi service to have finished starting; short enough that somebody standing at
+// the board sees the network appear rather than wondering if it worked.
+const uint32_t DL_SETUP_WIFI_DELAY_MS = 2000;
+
+// --- Short-boot safe mode ---------------------------------------------------
+// A board that resets a second into every boot is unreachable, which is the
+// worst failure this thing has - it cannot even be reflashed. After enough
+// consecutive short boots, stop doing the things that draw current or hold the
+// board busy (the setup AP, the GPS window) so it stays up long enough to be
+// plugged in and interrogated.
+//
+// Only touched on the risky path - incremented when setup mode is ENTERED and
+// cleared once the board has survived DL_SHORT_BOOT_S - so a normal clocked
+// boot, including every duty-cycled wake, writes nothing. Persisting a counter
+// on every wake would be real flash wear for no benefit.
+const char* const DL_GV_SHORT_BOOTS = "shortboots";
+const uint32_t DL_SHORT_BOOT_S      = 30;   // survive this long and the count clears
+const int      DL_SHORT_BOOT_LIMIT  = 3;    // this many in a row triggers safe mode
+bool dl_safe_mode = false;
+// Used from the shared (both-boards) GPS block, so it needs a compile-time
+// spelling that exists everywhere. On the 8266 this folds to a constant false and
+// the generated code is identical to having no safe mode at all.
+#define DL_IN_SAFE_MODE dl_safe_mode
 const uint32_t DL_GPS_HOURS_DEFAULT   = 24;
 const uint32_t DL_GPS_WINDOW_MAX_MS   = 300000;    // give up on a fix after 5 min
 bool     gps_window_open   = false;
@@ -514,3 +545,9 @@ struct CsvBuffer {
   size_t len;
   bool truncated;
 };
+
+// Boards without the COSIME power hardware have no safe mode to be in. Folds to
+// a constant so the generated code is exactly as it was before it existed.
+#ifndef DL_IN_SAFE_MODE
+#define DL_IN_SAFE_MODE false
+#endif

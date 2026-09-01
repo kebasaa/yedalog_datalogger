@@ -77,6 +77,18 @@ class DS3231 {
     // than requiring a meter on it.
     bool read_registers(uint8_t& control, uint8_t& status);
 
+    // The seven timekeeping bytes and the four ALARM1 bytes, exactly as stored.
+    // Deliberately raw and deliberately not gated on OSF: read()/read_alarm()
+    // both refuse without a trusted clock, which hides the evidence at precisely
+    // the moment it is wanted.
+    //
+    // ALARM1 shares the battery-backed register domain with the clock, so
+    // comparing it against the value last armed separates the two ways backup can
+    // fail: bytes retained with OSF set means VBAT holds the registers but the
+    // oscillator stopped, while zeroed bytes mean VBAT is not reaching the chip
+    // at all. Those need completely different fixes.
+    bool read_raw(uint8_t time[7], uint8_t alarm1[4]);
+
     // Arm Alarm1 for one instant (full date match) and enable the interrupt
     // output. Does NOT clear A1F and does NOT power anything off, so the caller
     // can still verify afterwards. Does NOT check that the target is in the

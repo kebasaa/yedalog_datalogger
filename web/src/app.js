@@ -315,13 +315,22 @@ function renderStatus(s) {
         s.sched.alwayson ? 'interval too short to sleep'
       : s.sched.sleep    ? 'woke on ' + s.sched.woke
                          : 'staying awake';
-      $('sched-hint').textContent =
-        (s.sched.alwayson
+      /* Setup mode first: the page came up on its own because the logger has no
+         clock, so say that before anything about intervals. Somebody who did not
+         ask for this page needs to know what it wants from them. */
+      /* Built in two steps rather than one expression: a trailing + on a nested
+         ternary binds to the last branch only, so the GPS note used to be
+         dropped in whichever branch it was not written against. */
+      var hint = s.sched.setup
+        ? 'No clock set - the logger switched WiFi on so you can set it. '
+          + 'Use Set clock on the Status tab; WiFi stays up until you do.'
+        : s.sched.alwayson
           ? 'Always on: this interval is too short to hand over to the clock.'
           : s.sched.sleep
             ? 'Sleeping between samples. Reachable only during a wake window.'
-            : 'Eligible to sleep between samples once duty cycling is enabled.')
-        + (s.sched.gpswin ? ' GPS window is open.' : '');
+            : 'Eligible to sleep between samples once duty cycling is enabled.';
+      if (s.sched.gpswin) hint += ' GPS window is open.';
+      $('sched-hint').textContent = hint;
     }
     out.push(card('Battery', power));
   }

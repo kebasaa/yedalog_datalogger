@@ -165,14 +165,20 @@ void dl_led_update() {
 
 // --- WiFi on/off ----------------------------------------------------------
 void dl_wifi_set(bool on) {
+  // Logged to the card, not just the console. Everything about the radio happens
+  // when the board is running from its own supply with no cable attached, which
+  // is precisely when dl_notify() reaches nobody - so "did the AP actually come
+  // up?" was unanswerable after the fact. dbg.csv exists for exactly this.
   if (on) {
-    if (h4wifi.apIsUp()) return;
+    if (h4wifi.apIsUp()) { dl_dbg("wifi on requested - already up"); return; }
     dl_wifi_last_station_ms = millis();   // start the idle clock, not at zero
     h4wifi.apUp();
+    dl_dbg("WiFi ON");
     dl_notify("WiFi on");
   } else {
-    if (!h4wifi.apIsUp()) return;
+    if (!h4wifi.apIsUp()) { dl_dbg("wifi off requested - already down"); return; }
     h4wifi.apDown();
+    dl_dbg("WiFi OFF");
     dl_notify("WiFi off");
   }
   dl_led_wifi_on = on;
@@ -192,6 +198,7 @@ void dl_wifi_set(bool on) {
 // EXIST but stay unassigned, so giving one a job later is a one-line change here
 // rather than a redesign of the classifier.
 void dl_btn_single() {
+  dl_dbg("button: single (wifi %s)", h4wifi.apIsUp() ? "up->down" : "down->up");
 #if DL_DUTY_CYCLE
   // The window only means anything duty-cycled: a wake measures, then waits this
   // long for someone to ask for WiFi before handing back to the DS3231. On an
@@ -206,9 +213,12 @@ void dl_btn_single() {
 #endif
   dl_wifi_set(!h4wifi.apIsUp());
 }
-void dl_btn_double() { dl_notify("Button: double click (unassigned)"); }
-void dl_btn_triple() { dl_notify("Button: triple click (unassigned)"); }
-void dl_btn_long()   { dl_notify("Button: long press (unassigned)"); }
+// Every gesture is logged to the card as well as announced. A button pressed on
+// a board running from its own supply used to leave no evidence at all, so
+// "nothing happened" could not be told apart from "the press was never seen".
+void dl_btn_double() { dl_dbg("button: double"); dl_notify("Button: double click (unassigned)"); }
+void dl_btn_triple() { dl_dbg("button: triple"); dl_notify("Button: triple click (unassigned)"); }
+void dl_btn_long()   { dl_dbg("button: long");   dl_notify("Button: long press (unassigned)"); }
 
 // Classify from the debounced level. H4 owns the debouncing - this only counts
 // releases inside a window and watches for a hold, because H4Plugins has no
@@ -560,13 +570,27 @@ uint32_t rtcregs_cmd(std::vector<std::string> vs) {
             c, (c & 0x80) ? 1 : 0, (c & 0x40) ? 1 : 0, (c & 0x04) ? 1 : 0, (c & 0x01) ? 1 : 0);
   dl_notify("stat=0x%02X OSF=%d A1F=%d (A1F set means SQW is pulled LOW)",
             s, (s & 0x80) ? 1 : 0, (s & 0x01) ? 1 : 0);
+  // Raw bytes FIRST, and never gated on OSF. The interpreted line below needs a
+  // trusted clock, so on a chip that has lost its time it printed nothing at all
+  // - hiding the evidence exactly when it matters. ALARM1 shares the
+  // battery-backed domain with the clock, so comparing these against the value
+  // last armed says whether VBAT held the registers.
+  uint8_t t[7], a[4];
+  if (rtc.read_raw(t, a)) {
+    dl_notify("raw time=%02X %02X %02X %02X %02X %02X %02X",
+              t[0], t[1], t[2], t[3], t[4], t[5], t[6]);
+    dl_notify("raw a1=%02X %02X %02X %02X (retained = VBAT held the registers)",
+              a[0], a[1], a[2], a[3]);
+  } else {
+    dl_notify("raw register read failed");
+  }
   uint32_t alarm_epoch = 0;
   char when[24];
   if (rtc.read_alarm(alarm_epoch)) {
     format_utc_timestamp(alarm_epoch, when, sizeof(when));
     dl_notify("alarm1 set for %s UTC", when);
   } else {
-    dl_notify("alarm1 time unreadable (no trusted clock?)");
+    dl_notify("alarm1 not decodable (no trusted clock) - use the raw bytes above");
   }
   return H4_CMD_OK;
 }

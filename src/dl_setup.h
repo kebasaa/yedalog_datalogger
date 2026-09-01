@@ -108,7 +108,26 @@ void h4setup(){
   sanitize_csv_text(ESP.getResetReason(), reset_reason_buf, sizeof(reset_reason_buf));
 #else
   boot_id = micros();
-  sanitize_csv_text(String("unknown"), reset_reason_buf, sizeof(reset_reason_buf));
+  // This used to be the literal string "unknown", which threw away the one fact
+  // that separates a collapsing rail from a firmware crash. Every CSV row and
+  // every debug line said "unknown" through an entire boot-loop investigation
+  // conducted by guesswork as a direct result.
+  {
+    const char* why;
+    switch (esp_reset_reason()) {
+      case ESP_RST_POWERON:  why = "poweron";  break;  // rail came up cleanly
+      case ESP_RST_BROWNOUT: why = "brownout"; break;  // supply collapsed: THE one to look for
+      case ESP_RST_PANIC:    why = "panic";    break;  // crash - there is a backtrace to find
+      case ESP_RST_TASK_WDT: why = "task_wdt"; break;
+      case ESP_RST_INT_WDT:  why = "int_wdt";  break;
+      case ESP_RST_WDT:      why = "wdt";      break;
+      case ESP_RST_SW:       why = "sw";       break;  // h4/reboot and esptool
+      case ESP_RST_DEEPSLEEP:why = "deepsleep";break;
+      case ESP_RST_EXT:      why = "ext";      break;  // EN pin
+      default:               why = "unknown";  break;
+    }
+    sanitize_csv_text(String(why), reset_reason_buf, sizeof(reset_reason_buf));
+  }
 #endif
   RtcRestartRecord rtc_record;
   rtc_time_valid = read_rtc_restart_record(rtc_record);
@@ -288,15 +307,26 @@ Serial.print(F("- MicroSD:                  "));
     if (woke_on_alarm) {
       uint32_t now_epoch = 0, alarm_epoch = 0;
       if (rtc.read(now_epoch) && rtc.read_alarm(alarm_epoch)) {
-        bool recent = (int32_t)(now_epoch - alarm_epoch) >= 0
-                   && (now_epoch - alarm_epoch) <= DL_ALARM_RECENT_S;
-        if (!recent) {
-          // Datably old, and the clock is good, so TURN_OFF is a hold we can
-          // trust. Safe to release SQW and stop the board switching itself on.
-          rtc.clear_alarm_flag();
-          woke_on_alarm = false;
-        }
+        // The clock is trustworthy, so TURN_OFF - asserted by initVariant() long
+        // before this line - is a hold we can rely on. Release SQW now, whether
+        // the flag was a real wake or one left standing.
+        //
+        // Holding A1F for the whole wake did give the rail two independent holds,
+        // but it also meant SQW read LOW for essentially the entire time the board
+        // was powered, which makes the signal almost impossible to interpret with
+        // a meter: low no longer distinguished "the alarm just fired" from "the
+        // board is simply awake". Now low means one thing - the wake itself.
+        //
+        // The recency test still decides the wake CAUSE, it just no longer decides
+        // whether to clear.
+        woke_on_alarm = (int32_t)(now_epoch - alarm_epoch) >= 0
+                     && (now_epoch - alarm_epoch) <= DL_ALARM_RECENT_S;
+        rtc.clear_alarm_flag();
       } else {
+        // No trusted clock: leave the flag ALONE. Clearing an undatable flag cost
+        // a thirty-boot loop once already - A1F can be the only thing holding the
+        // rail, and releasing a hold that cannot be reasoned about drops the board
+        // mid-boot, repeatedly. Staying on is recoverable; that was not.
         Serial.println(F("  ! DS3231 has no trusted time - keeping the alarm flag set"));
       }
     }
@@ -479,7 +509,9 @@ Serial.print(F("- MicroSD:                  "));
   };
 #endif
 
-  if (gps_present) {
+  // Safe mode skips the GPS window for the same reason it skips the AP: after
+  // repeated short boots, do less, not more.
+  if (gps_present && !DL_IN_SAFE_MODE) {
     gps_start_polling();
   } else {
     // Re-probe only. The supply is not touched: PWR_SW1 stays asserted for the
@@ -513,7 +545,28 @@ Serial.print(F("- MicroSD:                  "));
 
   // Drop the AP again once nobody has been connected for a while.
   h4.every(5000, [](){
+    // Setup mode ends the moment the logger can actually log. gps_boot_locked is
+    // exactly that, and it is set by settime_cmd, by a sane GPS fix and by
+    // activate_rtc_boot_time() - all three ways in, without hooking each.
+    if (dl_setup_mode && gps_boot_locked) {
+      dl_setup_mode = false;
+      // Restart the idle clock rather than inheriting however long the AP has
+      // already been up: whoever just set the time is mid-session, and cutting
+      // them off seconds later would be a poor reward for fixing it.
+      dl_wifi_last_station_ms = millis();
+      dl_notify("Clock set - leaving setup mode");
+    }
+#if USE_GPS
+    // A board whose whole purpose right now is to acquire a time should keep
+    // asking. One window gives up after DL_GPS_WINDOW_MAX_MS.
+    if (dl_setup_mode && !DL_IN_SAFE_MODE && gps_present && !gps_window_open) dl_gps_window_open();
+#endif
     if (!h4wifi.apIsUp()) return;
+    // Never time the AP out during setup. Two minutes is easily missed by
+    // somebody walking back to a bench, and an access point that vanishes with
+    // no explanation is the worst possible failure for a mode that exists to be
+    // reachable.
+    if (dl_setup_mode) { dl_wifi_last_station_ms = millis(); return; }
     if (WiFi.softAPgetStationNum() > 0) { dl_wifi_last_station_ms = millis(); return; }
     if ((uint32_t)(millis() - dl_wifi_last_station_ms) >= DL_WIFI_IDLE_MS) {
       dl_notify("No clients - switching WiFi off");
@@ -628,12 +681,70 @@ Serial.print(F("- MicroSD:                  "));
   // record the battery test is actually run for: each occurrence proves the
   // board came back, and "wake=alarm" proves the DS3231 did it rather than a
   // finger on the button. The uptime column restarting is the power cut itself.
-  dl_dbg("BOOT wake=%s rtc=%s duty=%s log=%lus batt=%s",
+  // Raw RTC state goes in the line too. A board that is looping cannot be watched
+  // over a console - the whole reason dbg.csv exists - so the evidence has to be
+  // recorded as it happens. ctrl/stat show whether SQW is configured and whether
+  // the oscillator stopped; the ALARM1 bytes, compared against what was last
+  // armed, say whether VBAT held the battery-backed registers at all.
+  uint8_t ctl = 0, sta = 0, rt[7] = {0}, a1[4] = {0};
+  if (ds3231_present) { rtc.read_registers(ctl, sta); rtc.read_raw(rt, a1); }
+  dl_dbg("BOOT reset=%s wake=%s rtc=%s duty=%s log=%lus batt=%s ctrl=%02X stat=%02X a1=%02X%02X%02X%02X",
+         reset_reason_buf,
          woke_on_alarm ? "alarm" : "button/power-on",
          ds3231_present ? (rtc.lost_power() ? "present-but-unset" : "ok") : "absent",
          duty_sleep_enabled ? "on" : "off",
          (unsigned long)log_interval_s,
-         bat.is_battery_present() ? "present" : "absent");
+         bat.is_battery_present() ? "present" : "absent",
+         ctl, sta, a1[0], a1[1], a1[2], a1[3]);
+
+  // The one power configuration that cannot work, said once rather than left to
+  // be rediscovered: this charger feeds the system load from its input and relies
+  // on the cell to buffer transients, so with no cell a radio burst collapses the
+  // rail. The firmware already knows both halves - say so.
+  if (dl_ext_power() == DL_PWR_PRESENT && !bat.is_battery_present()) {
+    Serial.println(F("  ! External power with NO battery fitted - the charger cannot"));
+    Serial.println(F("    buffer load transients; expect brownouts under radio bursts"));
+  }
+
+  // First boot / set device. A button or power-on wake means somebody is
+  // plausibly standing here; no clock off the DS3231 means they cannot be told
+  // anything useful and the board cannot log or sleep. Bring the radio up by
+  // itself so the clock can be set from a phone. An ALARM wake is excluded
+  // deliberately - nobody is there, and the board is already awake in this
+  // state, so the radio would just double the drain waiting for no one.
+  //
+  // The GPS half of this needs no code: dl_gps_window_open() is already called
+  // below whenever gps_present, so a fitted receiver starts hunting at boot and
+  // disciplines the DS3231 the moment a fresh, sane fix lands.
+  if (!woke_on_alarm && !rtc_time_valid) {
+    dl_setup_mode = true;
+    // Count consecutive short boots on this path only. If the last few boots all
+    // died within DL_SHORT_BOOT_S, raising the radio again just repeats whatever
+    // killed them - so stop, stay up, and say why. The count is cleared by a boot
+    // that survives, so a healthy board never sees this.
+    int shorts = h4_gvExists(DL_GV_SHORT_BOOTS) ? h4_gvGetInt(DL_GV_SHORT_BOOTS) : 0;
+    if (shorts >= DL_SHORT_BOOT_LIMIT) {
+      dl_safe_mode = true;
+      Serial.printf("- SAFE MODE:                %d short boots in a row - not starting WiFi\n", shorts);
+      Serial.println(F("    Set the clock over USB, or fix the supply, then power-cycle."));
+    } else {
+      h4_gvSetInt(DL_GV_SHORT_BOOTS, shorts + 1, true);
+    }
+    // Either way, a boot that lives long enough is proof the trouble has passed.
+    h4.once(DL_SHORT_BOOT_S * 1000UL, [](){
+      if (h4_gvExists(DL_GV_SHORT_BOOTS) && h4_gvGetInt(DL_GV_SHORT_BOOTS) != 0)
+        h4_gvSetInt(DL_GV_SHORT_BOOTS, 0, true);
+    });
+  }
+  if (dl_setup_mode && !dl_safe_mode) {
+    Serial.println(F("- Setup wake:               no clock set - WiFi on so you can set it"));
+    // Raised from a timer, NOT inline. Every path that has ever brought the AP up
+    // successfully has done so from the H4 loop - the button handler does - and
+    // h4setup() runs before H4's WiFi service has finished starting. Calling
+    // apUp() from here left the board silent on the console, which is a poor
+    // trade for saving one second.
+    h4.once(DL_SETUP_WIFI_DELAY_MS, [](){ dl_wifi_set(true); });
+  }
 
   dl_duty_arm();
 #else
