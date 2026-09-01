@@ -74,6 +74,14 @@
 #define DL_RTC_SOURCE_NAME "rtc"
 #endif
 
+// Debug log to dbg.csv on the card. Set to 0 in platformio.ini for a production
+// build: at 1 every logged event costs an open/append/flush/close on the SD card,
+// which is real time and real energy on a duty-cycled wake. It exists because a
+// test with both cables unplugged has no other witness.
+#ifndef DL_DEBUG_LOG
+#define DL_DEBUG_LOG 0
+#endif
+
 // How long to wait for a first GPS fix before falling back to the persisted clock.
 // Two minutes is right for an always-on 8266 that has all the time in the world.
 // It becomes 0 on a duty-cycled COSIME, where a wake is shorter than the grace
@@ -90,8 +98,18 @@
 // ---------------------------------------------------------------------------
 //  The power latch
 //
-//  COSIME switches its own 3V3 rail. The DS3231 alarm closes the latch; GPIO3 is
-//  what KEEPS it closed. Release it and the board removes its own power.
+//  COSIME switches its own 3V3 rail with a discrete FET soft-latch: U9
+//  (FDC658AP, P-FET) passes the rail, U7 (FDC6561AN, N-FET) pulls its gate down.
+//  TWO things pull that gate in PARALLEL - the DS3231 SQW line, and GPIO3
+//  (TURN_OFF). Either one alone holds the rail up, so BOTH must be released to
+//  power down. SQW is a level, not a pulse: it stays low for as long as A1F is
+//  set, which is why A1F is left standing for the whole wake and cleared only in
+//  dl_power_off().
+//
+//  GPIO3 still has to be asserted here, and the reason is the SW2 button wake
+//  rather than the alarm. SW2 pulls the gate only while it is physically held;
+//  A1F is clear on that path so SQW is high, and nothing else would keep the
+//  board alive the moment the button is released.
 //
 //  This has to happen before anything else can go wrong, and setup() is not
 //  available: H4 defines it (H4.cpp:392) and calls the weak h4setup() from there.

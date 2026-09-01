@@ -66,6 +66,15 @@ public:
    */
   bool delete_file(const char* filename);
 
+  /**
+   * Copy a file's contents to a stream. Exists so a log written while the board
+   * was running on battery can be pulled back over the serial console, without
+   * anyone having to take the card out. Takes a Print& rather than naming Serial
+   * so this library stays independent of how the caller talks to anyone.
+   * Returns false if the card is absent or the file will not open.
+   */
+  bool dump_file(const char* filename, Print& out);
+
 private:
   bool     cardPresent = false;  // true if init() succeeded
   uint8_t  _chipSelect = 15;

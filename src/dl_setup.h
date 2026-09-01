@@ -141,6 +141,13 @@ void h4setup(){
   h4p.addCmd("gpsnow", 0, 0, gpsnow_cmd);
   h4p.addCmd("gpsevery", 0, 0, gpsevery_cmd);
   h4p.addCmd("setlog", 0, 0, setlog_cmd);
+  h4p.addCmd("sleep", 0, 0, sleep_cmd);
+#if DL_DEBUG_LOG
+  h4p.addCmd("dbgdump", 0, 0, dbgdump_cmd);
+  h4p.addCmd("dbgclear", 0, 0, dbgclear_cmd);
+  h4p.addCmd("dumpfile", 0, 0, dumpfile_cmd);
+  h4p.addCmd("rtcregs", 0, 0, rtcregs_cmd);
+#endif
 #endif
 
   // Non-i2c devices
@@ -230,22 +237,69 @@ Serial.print(F("- MicroSD:                  "));
       Serial.println(F("Success (time out of range - needs settime or GPS)"));
     }
 
-    // Wake cause, then release the alarm. ORDER IS LOAD-BEARING, TWICE OVER:
+    // Wake cause. A1F set means the alarm woke us, clear means SW2 did.
     //
-    //  1. Read A1F BEFORE clearing it. Set means the alarm woke us, clear means
-    //     the wake button did. Reported only - nothing branches on it while it
-    //     is still untested whether SW2 disturbs the flag through R3.
-    //  2. Clear A1F only HERE, long after initVariant() asserted the latch pin.
-    //     A1F holds SQW low and SQW holds the 3V3 rail on, so clearing it before
-    //     the firmware is holding GPIO3 removes the board's own power mid-boot.
-    //     initVariant() runs before the Arduino task; this runs inside h4setup().
-    //     Never move this earlier, and never move the latch assert later.
+    // A1F is deliberately NOT cleared here, and that is a change from how this
+    // started. A1F holds SQW low, and SQW is one of the two parallel pull-downs
+    // holding the rail up - so leaving it set means an alarm wake is held by BOTH
+    // SQW and TURN_OFF for the whole wake, instead of by TURN_OFF alone from ~2 s
+    // after boot onwards. Clearing it here threw away a hold for no benefit, and
+    // did so at the one moment the board is least able to survive losing it.
     //
-    // It must happen at all, though: leave A1F set and SQW stays low, which pins
-    // the latch closed so the board can never power off and the next alarm can
-    // never re-assert it.
+    // Make the pin work before reasoning about what it is doing. On a chip that
+    // has just powered up, A1IE is 0 (alarm not connected to INT/SQW) and BBSQW
+    // is 0 (pin goes high impedance the moment VCC drops) - so SQW idles high
+    // forever and the alarm can neither hold the rail nor restore it. This used
+    // to be set only inside arm_alarm(), i.e. only at power-off, which left the
+    // pin dead for the whole wake and dead again after any RTC reset.
+    //
+    // Must come BEFORE the stale-A1F check below: that check clears A1F to
+    // release SQW, which means nothing while A1IE still leaves the pin
+    // disconnected from the alarm in the first place.
+    if (!rtc.configure_output()) {
+      Serial.println(F("  ! DS3231 control register write failed - SQW will not work"));
+    }
+
+    // The clear now happens in dl_power_off(), where releasing SQW is the point -
+    // EXCEPT for a stale flag, which has to be cleared here.
+    //
+    // A1F is battery-backed, so one left standing from a previous cycle pulls SQW
+    // low the instant power is applied: the rail comes up on its own, before any
+    // firmware runs, and then SQW holds the board on for the whole wake. That is
+    // the "it turns on by itself when I connect power" behaviour.
+    //
+    // A1F alone cannot tell that from a real wake - it is the same bit. The alarm
+    // TIME can: a genuine wake boots a second or two after its alarm, while a
+    // stale flag is minutes or days past. So keep the flag (and the second hold
+    // on the rail) only when the alarm is recent; otherwise clear it, which drops
+    // SQW and leaves TURN_OFF as the sole hold, exactly as on an SW2 wake.
+    //
+    // Without a trusted clock the flag is LEFT ALONE. That is the opposite of
+    // what this first did, and the reversal was paid for: treating an undatable
+    // flag as stale and clearing it produced a boot loop - roughly thirty boots,
+    // each about two seconds long, every one logged rtc=present-but-unset. A1F
+    // can be the only thing holding the rail, and releasing a hold you cannot
+    // reason about drops the board mid-boot, over and over.
+    //
+    // Staying on is recoverable - pull the power, or set the clock and let the
+    // next power-off clear the flag properly. A rail that collapses two seconds
+    // into every boot is not: it cannot even be reflashed.
     woke_on_alarm = rtc.alarm_fired();
-    rtc.clear_alarm_flag();
+    if (woke_on_alarm) {
+      uint32_t now_epoch = 0, alarm_epoch = 0;
+      if (rtc.read(now_epoch) && rtc.read_alarm(alarm_epoch)) {
+        bool recent = (int32_t)(now_epoch - alarm_epoch) >= 0
+                   && (now_epoch - alarm_epoch) <= DL_ALARM_RECENT_S;
+        if (!recent) {
+          // Datably old, and the clock is good, so TURN_OFF is a hold we can
+          // trust. Safe to release SQW and stop the board switching itself on.
+          rtc.clear_alarm_flag();
+          woke_on_alarm = false;
+        }
+      } else {
+        Serial.println(F("  ! DS3231 has no trusted time - keeping the alarm flag set"));
+      }
+    }
     Serial.print(F("- Wake cause:               "));
     Serial.println(woke_on_alarm ? F("DS3231 alarm") : F("button or power-on"));
   }
@@ -563,6 +617,25 @@ Serial.print(F("- MicroSD:                  "));
   }
   dl_gps_schedule_apply(h4_gvExists(DL_GV_GPS_HOURS) ? (uint32_t)h4_gvGetInt(DL_GV_GPS_HOURS)
                                                      : DL_GPS_HOURS_DEFAULT);
+
+  // Duty cycling, last: everything it checks before dropping the rail has to
+  // exist first. Off unless explicitly persisted on.
+  duty_sleep_enabled = h4_gvExists(DL_GV_SLEEP) && h4_gvGetInt(DL_GV_SLEEP) != 0;
+  Serial.print(F("- Duty cycling:             "));
+  Serial.println(duty_sleep_enabled ? F("on") : F("off (staying awake)"));
+
+  // One line per wake, written before anything else can go wrong. This is the
+  // record the battery test is actually run for: each occurrence proves the
+  // board came back, and "wake=alarm" proves the DS3231 did it rather than a
+  // finger on the button. The uptime column restarting is the power cut itself.
+  dl_dbg("BOOT wake=%s rtc=%s duty=%s log=%lus batt=%s",
+         woke_on_alarm ? "alarm" : "button/power-on",
+         ds3231_present ? (rtc.lost_power() ? "present-but-unset" : "ok") : "absent",
+         duty_sleep_enabled ? "on" : "off",
+         (unsigned long)log_interval_s,
+         bat.is_battery_present() ? "present" : "absent");
+
+  dl_duty_arm();
 #else
   h4.every(MEASUREMENT_INTERVAL * 1000, processData);
 #endif

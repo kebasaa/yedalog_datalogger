@@ -11,6 +11,7 @@ static const uint8_t REG_STATUS  = 0x0F;  // OSF - - - EN32k BSY A2F A1F
 static const uint8_t OSF_BIT = 0x80;      // oscillator stopped since last set
 static const uint8_t A1F_BIT = 0x01;      // alarm 1 fired
 static const uint8_t EOSC_BIT  = 0x80;    // 0 = oscillator runs on the coin cell
+static const uint8_t BBSQW_BIT = 0x40;    // 1 = keep driving INT/SQW on VBAT
 static const uint8_t INTCN_BIT = 0x04;    // 1 = SQW is the alarm output
 static const uint8_t A1IE_BIT  = 0x01;    // alarm 1 interrupt enable
 
@@ -139,6 +140,54 @@ bool DS3231::alarm_fired(void) {
   return (status & A1F_BIT) != 0;
 }
 
+bool DS3231::configure_output(void) {
+  uint8_t c;
+  if (!rd(REG_CONTROL, &c, 1)) return false;
+  c &= (uint8_t)~EOSC_BIT;      // oscillator keeps running on the cell
+  c |= BBSQW_BIT;               // and keeps driving INT/SQW when VCC is gone
+  c |= INTCN_BIT;               // alarm interrupt, not a square wave
+  c |= A1IE_BIT;                // alarm 1 is allowed to drive the pin
+  return wr(REG_CONTROL, &c, 1);
+}
+
+bool DS3231::read_registers(uint8_t& control, uint8_t& status) {
+  if (!rd(REG_CONTROL, &control, 1)) return false;
+  return rd(REG_STATUS, &status, 1);
+}
+
+bool DS3231::read_alarm(uint32_t& epoch) {
+  uint32_t now = 0;
+  if (!read(now)) return false;           // no trusted clock, nothing to compare to
+
+  uint8_t a[4];
+  if (!rd(REG_ALARM1, a, 4)) return false;
+  // Mask the A1Mx enable bits out of each field, and DY/DT out of the day byte.
+  uint8_t s  = bcd2dec((uint8_t)(a[0] & 0x7F));
+  uint8_t mi = bcd2dec((uint8_t)(a[1] & 0x7F));
+  uint8_t h  = bcd2dec((uint8_t)(a[2] & 0x3F));
+  uint8_t d  = bcd2dec((uint8_t)(a[3] & 0x3F));
+  if (d < 1 || d > 31 || h > 23 || mi > 59 || s > 59) return false;
+
+  Tm t = from_epoch(now);
+  epoch = to_epoch(t.Y, t.Mo, d, h, mi, s);
+  // ALARM1 has no month, so the day-of-month is ambiguous and the current month
+  // is only the first guess. Roll back a month when that guess lands more than a
+  // day in the FUTURE - such a target cannot be this month's.
+  //
+  // The threshold matters. Rolling back on any future time at all was wrong: an
+  // alarm that is merely armed and has not fired yet is legitimately seconds or
+  // minutes ahead, and rtcregs duly reported one armed for 06:56 today as
+  // 2026-08-01. A day of slack covers every wake interval this logger uses while
+  // still catching a genuine previous-month date.
+  if ((int32_t)(epoch - now) > 86400L) {
+    int y = t.Y;
+    uint8_t mo = t.Mo;
+    if (mo == 1) { mo = 12; y--; } else { mo--; }
+    epoch = to_epoch(y, mo, d, h, mi, s);
+  }
+  return true;
+}
+
 bool DS3231::clear_alarm_flag(void) {
   uint8_t status;
   if (!read_status(status)) return false;
@@ -159,15 +208,18 @@ bool DS3231::arm_alarm(uint32_t epoch) {
   uint8_t a[4] = { dec2bcd(t.s), dec2bcd(t.mi), dec2bcd(t.h), dec2bcd(t.D) };
   if (!wr(REG_ALARM1, a, 4)) return false;
 
-  uint8_t c;
-  if (!rd(REG_CONTROL, &c, 1)) return false;
-  c &= (uint8_t)~EOSC_BIT;      // keep the oscillator running on the coin cell
-  c |= INTCN_BIT;               // SQW becomes the alarm interrupt, not a square wave
-  c |= A1IE_BIT;                // and alarm 1 is allowed to drive it
-  if (!wr(REG_CONTROL, &c, 1)) return false;
+  // Same bits configure_output() sets, repeated here on purpose. This is the last
+  // moment before the rail drops, so an RTC that reset at some point since boot
+  // is still correct when it finally has to matter. BBSQW especially: without it
+  // the pin goes high impedance the instant VCC falls, and the alarm we are
+  // arming right now would set A1F to no effect.
+  if (!configure_output()) return false;
+  return true;
 
-  // Clear A1F LAST. Until this happens a previous alarm is still holding SQW
-  // low; clearing it earlier in the sequence would release the latch before the
-  // new alarm was armed, which on this board means powering off with no way back.
-  return clear_alarm_flag();
+  // A1F is deliberately NOT cleared here. On this board clearing it releases SQW,
+  // and SQW is one of the two pull-downs holding the rail up - so the clear is
+  // the power switch, not housekeeping, and it cannot happen inside arming. The
+  // caller re-reads the clock after this returns to prove the target is still in
+  // the future; that check has to run while the board is still safely powered,
+  // because an alarm in the past means a board that never wakes again.
 }

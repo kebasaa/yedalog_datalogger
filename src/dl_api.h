@@ -763,11 +763,13 @@ size_t dl_status_json(){
   // Scheduling. Its presence is also what tells the page to render the controls
   // at all - the same trick "pwr" uses above, so one app.js serves both boards
   // and the ESP8266 simply never sees them.
-  p += snprintf(b + p, N - p, ",\"sched\":{\"log\":%lu,\"gpsh\":%lu,\"alwayson\":%s,\"gpswin\":%s}",
+  p += snprintf(b + p, N - p, ",\"sched\":{\"log\":%lu,\"gpsh\":%lu,\"alwayson\":%s,\"gpswin\":%s,\"sleep\":%s,\"woke\":\"%s\"}",
     (unsigned long)log_interval_s,
     (unsigned long)(h4_gvExists(DL_GV_GPS_HOURS) ? h4_gvGetInt(DL_GV_GPS_HOURS) : (int)DL_GPS_HOURS_DEFAULT),
     log_interval_s < DL_ALWAYS_ON_BELOW_S ? "true" : "false",
-    gps_window_open ? "true" : "false");
+    gps_window_open ? "true" : "false",
+    duty_sleep_enabled ? "true" : "false",
+    woke_on_alarm ? "alarm" : "button");
 #endif
 
 #if USE_GPS

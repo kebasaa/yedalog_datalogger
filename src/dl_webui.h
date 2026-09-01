@@ -397,6 +397,7 @@ bool dl_schedule_wake(uint32_t seconds) {
   }
   char when[24];
   format_utc_timestamp(target, when, sizeof(when));
+  dl_dbg("alarm armed for %s (in %lu s)", when, (unsigned long)seconds);
   dl_notify("Wake armed for %s UTC", when);
   return true;
 }
@@ -414,11 +415,30 @@ void dl_power_off(uint32_t seconds) {
     return;
   }
   Serial.flush();
+
+  // Two pull-downs hold the P-FET gate, so both have to let go. Release them in
+  // this order, because it is the deterministic one: if SQW alone was holding the
+  // rail the board stops at step 1, and if TURN_OFF was holding it too, step 2
+  // finishes the job. The other order risks releasing TURN_OFF while SQW is still
+  // low, which looks like the power-off silently failing.
+  //
+  // Step 1 - SQW. This is the DS3231 register write that is the actual off
+  // switch: A1F holds SQW low, so clearing it lets SQW rise. Safe to do only
+  // here, with the next alarm already armed AND verified to be in the future.
+  rtc.clear_alarm_flag();
+
+  // Step 2 - TURN_OFF, the pull-down that keeps the board alive after SW2 is
+  // released on a button wake, when A1F is clear and SQW is high.
   digitalWrite(DL_PIN_LATCH, DL_LATCH_ACTIVE == HIGH ? LOW : HIGH);
-  // On USB the DevKitC's own regulator keeps the module alive and the latch is
-  // not in control, so this is reached and means nothing. On battery it is not.
+
+  // Reaching this on USB does NOT mean the power-off failed, which is how the
+  // old wording here read and how it was twice misread. The rail really does
+  // drop - it takes the DS3231 and every sensor with it - but the ESP32 module
+  // is fed from VBUS, so the MCU keeps running with its I2C slaves unpowered.
+  // That half-powered state is what wedges the bus and loses the clock, so it is
+  // worth saying rather than shrugging at. On battery, reaching this is a fault.
   delay(2000);
-  dl_notify("Still alive - latch did not cut power (running on USB?)");
+  dl_notify("Rail dropped but MCU still fed from USB - RTC and sensors are now unpowered");
 }
 #endif
 
@@ -495,7 +515,12 @@ uint32_t settime_cmd(std::vector<std::string> vs) {
 uint32_t setwake_cmd(std::vector<std::string> vs) {
   if (vs.size() < 1) { dl_notify("setwake needs a number of seconds"); return H4_CMD_TOO_FEW_PARAMS; }
   uint32_t seconds = (uint32_t)atol(vs[0].c_str());
-  return dl_schedule_wake(seconds) ? H4_CMD_OK : H4_CMD_PAYLOAD_FORMAT;
+  if (!dl_schedule_wake(seconds)) return H4_CMD_PAYLOAD_FORMAT;
+  // Worth saying plainly, because "Wake armed" on its own overstates it: an alarm
+  // cannot fire again while A1F is still set from the last one, and A1F is only
+  // cleared at power-off. Armed here means armed for the next poweroff, not now.
+  dl_notify("Armed only - it goes live at power-off, when A1F is cleared");
+  return H4_CMD_OK;
 }
 
 // poweroff/<seconds> - arm the wake, then release the latch and die.
@@ -503,6 +528,171 @@ uint32_t setwake_cmd(std::vector<std::string> vs) {
 uint32_t poweroff_cmd(std::vector<std::string> vs) {
   if (vs.size() < 1) { dl_notify("poweroff needs the seconds to sleep for"); return H4_CMD_TOO_FEW_PARAMS; }
   dl_power_off((uint32_t)atol(vs[0].c_str()));
+  return H4_CMD_OK;
+}
+
+#if DL_DEBUG_LOG
+// dbgdump - print dbg.csv to the SERIAL port only. Deliberately not routed
+// through dl_notify(): the file is thousands of lines and dl_notify formats into
+// a 160-byte buffer and pushes a toast per line, which would drown the browser
+// and truncate everything worth reading. Reconnect USB and read it here.
+uint32_t dbgdump_cmd(std::vector<std::string> vs) {
+  (void)vs;
+  Serial.println(F("---8<--- dbg.csv begin ---8<---"));
+  bool ok = sd.dump_file("dbg.csv", Serial);
+  Serial.println(F("---8<--- dbg.csv end ---8<---"));
+  if (!ok) dl_notify("Could not open dbg.csv (no card, or nothing logged yet)");
+  return H4_CMD_OK;
+}
+
+// rtcregs - decode the two DS3231 registers that decide whether SQW works.
+//
+// Exists because both of the faults that stopped it working were invisible from
+// the console: A1IE=0 left the alarm disconnected from the pin, and BBSQW=0 put
+// the pin into high impedance the moment VCC dropped. Both took a meter on SQW
+// and a guess to find. This shows them directly.
+uint32_t rtcregs_cmd(std::vector<std::string> vs) {
+  (void)vs;
+  if (!ds3231_present) { dl_notify("No DS3231"); return H4_CMD_OK; }
+  uint8_t c = 0, s = 0;
+  if (!rtc.read_registers(c, s)) { dl_notify("DS3231 register read failed"); return H4_CMD_OK; }
+  dl_notify("ctrl=0x%02X EOSC=%d BBSQW=%d INTCN=%d A1IE=%d",
+            c, (c & 0x80) ? 1 : 0, (c & 0x40) ? 1 : 0, (c & 0x04) ? 1 : 0, (c & 0x01) ? 1 : 0);
+  dl_notify("stat=0x%02X OSF=%d A1F=%d (A1F set means SQW is pulled LOW)",
+            s, (s & 0x80) ? 1 : 0, (s & 0x01) ? 1 : 0);
+  uint32_t alarm_epoch = 0;
+  char when[24];
+  if (rtc.read_alarm(alarm_epoch)) {
+    format_utc_timestamp(alarm_epoch, when, sizeof(when));
+    dl_notify("alarm1 set for %s UTC", when);
+  } else {
+    dl_notify("alarm1 time unreadable (no trusted clock?)");
+  }
+  return H4_CMD_OK;
+}
+
+// dumpfile/<name> - print any file on the card to the serial port. The same
+// escape hatch as dbgdump, for the data and status files: after a run with both
+// cables unplugged, this is how the CSV gets looked at without pulling the card.
+uint32_t dumpfile_cmd(std::vector<std::string> vs) {
+  if (vs.size() < 1) { dl_notify("dumpfile needs a filename, e.g. data_20260828.csv"); return H4_CMD_TOO_FEW_PARAMS; }
+  Serial.printf("---8<--- %s begin ---8<---\n", vs[0].c_str());
+  bool ok = sd.dump_file(vs[0].c_str(), Serial);
+  Serial.printf("\n---8<--- %s end ---8<---\n", vs[0].c_str());
+  if (!ok) dl_notify("Could not open %s", vs[0].c_str());
+  return H4_CMD_OK;
+}
+
+// dbgclear - start a fresh log. Worth doing before a test so the run under
+// examination is not buried in the previous one.
+uint32_t dbgclear_cmd(std::vector<std::string> vs) {
+  (void)vs;
+  dl_notify(sd.delete_file("dbg.csv") ? "dbg.csv cleared" : "Could not clear dbg.csv");
+  return H4_CMD_OK;
+}
+#endif
+
+// --- Duty cycling ---------------------------------------------------------
+//
+// The cycle: wake -> measure -> (maybe wait for a human) -> arm the alarm and
+// drop the rail. Everything that could make that a one-way trip is checked
+// before the latch is released, and each check re-tests later rather than
+// giving up, because "decided once not to sleep" is how a battery empties.
+void dl_try_sleep();
+
+// Returns true (with a reason) when sleeping now would be wrong or unsafe.
+bool dl_sleep_blocked(const char** why) {
+  if (!duty_sleep_enabled)                   { *why = "duty cycling is off";            return true; }
+  if (!ds3231_present)                       { *why = "no DS3231 to wake us";           return true; }
+  if (!rtc.is_present() || rtc.lost_power()) { *why = "DS3231 has no trusted time";     return true; }
+  // Below the threshold a wake cycle could not complete before the next one is
+  // due, so handing over would mean missing samples - or worse, arming an alarm
+  // that is already in the past by the time it is written.
+  if (log_interval_s < DL_ALWAYS_ON_BELOW_S) { *why = "interval is below the always-on threshold"; return true; }
+  if (!duty_sample_done)                     { *why = "no sample logged yet this wake"; return true; }
+  // Somebody is using the UI. Dropping the rail underneath them would look
+  // exactly like a crash, and they have no way to ask for it back except the
+  // wake button.
+  if (h4wifi.apIsUp())                       { *why = "WiFi is on";                     return true; }
+  return false;
+}
+
+void dl_try_sleep() {
+  if (duty_retry_timer) { h4.cancel(duty_retry_timer); duty_retry_timer = nullptr; }
+  const char* why = nullptr;
+  if (dl_sleep_blocked(&why)) {
+    dl_dbg("sleep blocked: %s", why);
+    dl_notify("Not sleeping - %s", why);
+    // Only keep re-testing while duty cycling is actually on, or a board with
+    // sleep switched off would print this forever.
+    if (duty_sleep_enabled)
+      duty_retry_timer = h4.once(DL_SLEEP_RETRY_MS, [](){ duty_retry_timer = nullptr; dl_try_sleep(); });
+    return;
+  }
+
+  // Keep the cadence honest: the next wake should land one interval after THIS
+  // wake began, not one interval after we happened to finish deciding. Without
+  // this every cycle drifts later by however long the board stayed awake.
+  uint32_t secs = log_interval_s;
+  uint32_t now = 0;
+  if (rtc_boot_epoch && rtc.read(now)) {
+    uint32_t target = rtc_boot_epoch + log_interval_s;
+    int32_t remaining = (int32_t)(target - now);
+    secs = remaining > 0 ? (uint32_t)remaining : log_interval_s;
+  }
+
+  // Logged as both numbers on purpose: "sleeping for 116 s" alone reads as if the
+  // interval were measured from power-down. It is not - the anchor is the wake.
+  dl_dbg("sleeping %lu s; next wake %lu s after this one began",
+         (unsigned long)secs, (unsigned long)log_interval_s);
+  dl_power_off(secs);
+  // If this line ever appears in dbg.csv the latch did NOT cut the rail. On
+  // battery that is a hardware fault worth knowing about; on USB it is expected.
+  dl_dbg("latch released but still running");
+
+  // Only reached when the latch did not cut power - i.e. on USB, where the
+  // DevKitC's own regulator keeps the module alive. Re-arm on the interval so
+  // the bench behaves like the field, minus the actual power cut.
+  if (duty_sleep_enabled)
+    duty_retry_timer = h4.once(log_interval_s * 1000UL, [](){ duty_retry_timer = nullptr; dl_try_sleep(); });
+}
+
+// Arm the cycle for THIS wake. An alarm wake has nobody standing at the board,
+// so it sleeps as soon as a sample is safely written; a button or power-on wake
+// means a human is present, and gets the full window to reach for the WiFi
+// button first. Waiting five minutes on every unattended wake would put a floor
+// under the duty cycle that defeats the point of having one.
+void dl_duty_arm() {
+  if (!duty_sleep_enabled) return;
+  if (duty_window_timer) { h4.cancel(duty_window_timer); duty_window_timer = nullptr; }
+  // Take the wake's measurement NOW rather than waiting a full interval for the
+  // periodic timer to come round. Duty-cycled, the interval is realised by the
+  // sleep, not by the timer - without this every wake would sit awake for a
+  // whole logging interval before producing the row it woke up to produce.
+  h4.once(DL_DUTY_FIRST_SAMPLE_MS, processData);
+  uint32_t wait_ms = woke_on_alarm ? 1 : DL_WIFI_WINDOW_MS;
+  if (woke_on_alarm) dl_notify("Alarm wake - sleeping once a sample is logged");
+  else               dl_notify("Awake for %lu min before sleeping - press the WiFi button to stay up",
+                               (unsigned long)(DL_WIFI_WINDOW_MS / 60000));
+  duty_window_timer = h4.once(wait_ms, [](){ duty_window_timer = nullptr; dl_try_sleep(); });
+}
+
+// sleep/<0|1> - turn duty cycling on or off, persisted across reboots.
+uint32_t sleep_cmd(std::vector<std::string> vs) {
+  if (vs.size() < 1) { dl_notify("sleep needs 1 (sleep between samples) or 0 (stay awake)"); return H4_CMD_TOO_FEW_PARAMS; }
+  duty_sleep_enabled = atoi(vs[0].c_str()) != 0;
+  h4_gvSetInt(DL_GV_SLEEP, duty_sleep_enabled ? 1 : 0, true);
+  if (!duty_sleep_enabled) {
+    if (duty_window_timer) { h4.cancel(duty_window_timer); duty_window_timer = nullptr; }
+    if (duty_retry_timer)  { h4.cancel(duty_retry_timer);  duty_retry_timer  = nullptr; }
+    dl_notify("Duty cycling off - staying awake");
+    return H4_CMD_OK;
+  }
+  // Enabling does NOT sleep immediately: whoever just typed this is standing at
+  // the board, so give them the same window a button wake gets.
+  dl_notify("Duty cycling on");
+  if (duty_window_timer) h4.cancel(duty_window_timer);
+  duty_window_timer = h4.once(DL_WIFI_WINDOW_MS, [](){ duty_window_timer = nullptr; dl_try_sleep(); });
   return H4_CMD_OK;
 }
 #endif

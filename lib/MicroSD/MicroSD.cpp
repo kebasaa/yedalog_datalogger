@@ -75,9 +75,14 @@ uint16_t MicroSD::write_data(const char* filename,
     return WRITE_CARD_MISSING;
   }
 
-  // Estimate required space for one full day of logs
+  // Estimate required space for one full day of logs.
+  // logFreq_s == 0 used to divide by zero here and panic the board
+  // (IntegerDivideByZero) - a caller asking to append a one-off line with no
+  // periodicity is a reasonable thing to do, and crashing is not a reasonable
+  // answer to it. Treat 0 as once a minute: conservative enough to keep the
+  // free-space check meaningful without pretending to know a rate.
   size_t entrySize = strlen(data_str) + 2; // data + newline
-  uint32_t entriesPerDay = 86400UL / logFreq_s;
+  uint32_t entriesPerDay = 86400UL / (logFreq_s ? logFreq_s : 60UL);
   uint64_t requiredBytes = uint64_t(entrySize) * entriesPerDay;
 
   // Ensure enough free space by deleting oldest files
@@ -170,6 +175,20 @@ uint32_t MicroSD::closeFailCount() const { return _closeFailCount; }
 bool MicroSD::delete_file(const char* filename) {
   if (!cardPresent) return false;
   return SD.remove(filename);
+}
+
+bool MicroSD::dump_file(const char* filename, Print& out) {
+  if (!cardPresent) return false;
+  SdFile f;
+  if (!f.open(filename, O_READ)) return false;
+  // Buffered rather than byte-at-a-time: a debug log from an overnight run is
+  // tens of kilobytes, and one SPI transaction per character makes dumping it
+  // take longer than the run did.
+  uint8_t buf[64];
+  int n;
+  while ((n = f.read(buf, sizeof(buf))) > 0) out.write(buf, (size_t)n);
+  f.close();
+  return true;
 }
 
 uint16_t MicroSD::crc16_ccitt_compute(const char* data, uint16_t init, uint16_t poly) {

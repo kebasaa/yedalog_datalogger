@@ -52,7 +52,17 @@ void processDataBuffered(void){
     gps_boot_locked = true;
   }
   if (!gps_boot_locked) {
-    if ((now_ms - boot_ms) >= BOOT_GPS_GRACE_MS && activate_rtc_boot_time(now_ms)) {
+    // The grace period exists to give a GPS a chance before falling back to the
+    // stored clock. A duty-cycled wake cannot afford it: the whole wake is meant
+    // to be shorter than this, so waiting would mean every wake spends two
+    // minutes awake before it is even allowed to log. Runtime state, not the
+    // DL_DUTY_CYCLE build flag - duty cycling is switched on with sleep/1 now,
+    // and keying this off the build flag left it at two minutes.
+    uint32_t grace = BOOT_GPS_GRACE_MS;
+#if DL_BOARD_COSIME
+    if (duty_sleep_enabled) grace = 0;
+#endif
+    if ((now_ms - boot_ms) >= grace && activate_rtc_boot_time(now_ms)) {
       gps_time_sane = false;
     } else {
       Serial.println(F("Waiting for first fresh/sane GPS date/time before logging"));
@@ -409,6 +419,27 @@ void processDataBuffered(void){
     dl_sd_cap_mb  = sd.getCapacityMB();
     dl_sd_free_mb = sd.getFreeMB();
     DL_SAMPLE_HEAP_MARK("sdstat");
+#if DL_BOARD_COSIME
+    // Gates duty cycling: the board must not drop its own power until this wake
+    // has actually produced a row. Set on WRITE_OK only - a wake that measured
+    // but could not write to the card has achieved nothing, and sleeping on it
+    // would burn a whole cycle per sample for no data.
+    duty_sample_done = true;
+    // The wake exists to produce this row. Now that it has, do not sit out the
+    // rest of the 30 s retry interval: dl_try_sleep() runs at ~2 s, before the
+    // sample at 3 s, so it always blocks once and every alarm wake was staying
+    // up 32 s instead of 5 - 27% duty rather than 4%. Deferred by a beat so this
+    // sample finishes writing first, and skipped while a wake window is open so
+    // it cannot cut short the time a human was promised.
+    // Next loop pass, not a delay: the row is on the card (write_data flushes and
+    // closes before returning), so the wake's job is done. It cannot be called
+    // inline from here, though - processDataBuffered() still has status rows to
+    // write below, and releasing the latch mid-function would lose them.
+    if (duty_sleep_enabled && !duty_window_timer) {
+      if (duty_retry_timer) h4.cancel(duty_retry_timer);
+      duty_retry_timer = h4.once(1, [](){ duty_retry_timer = nullptr; dl_try_sleep(); });
+    }
+#endif
   }
   if (write_status != MicroSD::WRITE_OK) sd_status_pending = true;
   if (write_status == MicroSD::WRITE_OK && (!boot_status_written || sd_status_pending)) {

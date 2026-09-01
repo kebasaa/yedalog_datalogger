@@ -46,26 +46,65 @@ class DS3231 {
 
     bool is_present(void) const { return _present; }
 
-    // --- Alarm 1: the wake source ------------------------------------------
+    // --- Alarm 1: the power switch -----------------------------------------
     //
-    // SQW is what closes the power latch, and A1F is what holds SQW low. The
-    // alarm flag is therefore not housekeeping on this board - it is the power
-    // switch, and the order these are called in decides whether the board lives.
+    // On the COSIME board SQW is not a wake pulse, it is a level. U7/U9 are a
+    // discrete FET soft-latch and SQW is one of two parallel pull-downs on the
+    // P-FET gate (the other is the MCU's TURN_OFF pin). A1F holds SQW low, so:
+    //
+    //     alarm fires -> A1F set -> SQW low  -> rail ON
+    //     A1F cleared          -> SQW high -> that hold released
+    //
+    // clear_alarm_flag() is therefore the off switch, not housekeeping.
 
-    // Arm Alarm1 for one instant (full date match), enable the interrupt output,
-    // and clear A1F last. Does NOT check that the target is in the future - the
-    // caller must, because an alarm in the past means the board powers off and
-    // never wakes, recoverable only by pressing the wake button.
+    // Put INT/SQW into the state this board needs, and do it at boot rather than
+    // waiting until an alarm is armed. Two bits decide whether the pin works at
+    // all, and both default AGAINST us on a chip that has just powered up:
+    //
+    //   A1IE  - power-on default 0, so alarm 1 is not connected to the pin and it
+    //           simply idles high however correctly the alarm is set.
+    //   BBSQW - power-on default 0, which puts INT/SQW into HIGH IMPEDANCE
+    //           whenever VCC falls below VPF. That is exactly the sleep
+    //           condition, so the alarm sets A1F but the pin cannot pull the gate
+    //           and the board never wakes itself.
+    //
+    // Also clears EOSC (oscillator keeps running on the cell) and sets INTCN
+    // (alarm interrupt, not square wave). Read-modify-write: A2IE and the RS bits
+    // belong to whoever set them.
+    bool configure_output(void);
+
+    // Raw control and status, for a diagnostic that can explain the pin rather
+    // than requiring a meter on it.
+    bool read_registers(uint8_t& control, uint8_t& status);
+
+    // Arm Alarm1 for one instant (full date match) and enable the interrupt
+    // output. Does NOT clear A1F and does NOT power anything off, so the caller
+    // can still verify afterwards. Does NOT check that the target is in the
+    // future either - the caller must, because an alarm in the past means the
+    // board powers off and never wakes, recoverable only by pressing SW2.
     bool arm_alarm(uint32_t epoch);
 
-    // Clear A1F. MUST NOT run before the latch pin is asserted: A1F holds SQW
-    // low, SQW holds the rail on, so clearing it while the firmware is not yet
-    // holding GPIO3 kills the board instantly, mid-boot.
+    // Release SQW. This is the power-off action: call it only when the board is
+    // meant to stop, after the next alarm is armed and verified. While TURN_OFF
+    // is still asserted the rail survives this, which is what lets a diagnostic
+    // clear the flag without dying - but do not rely on that as a safety net.
     bool clear_alarm_flag(void);
 
     // Has Alarm1 fired? Read at boot BEFORE clearing, to learn whether the alarm
     // or the button woke us.
     bool alarm_fired(void);
+
+    // The instant Alarm1 is set for, as a UTC epoch. A1F alone cannot tell a
+    // genuine wake from a flag left standing since the last cycle - and a stale
+    // one matters, because it pulls SQW low the moment power is applied and turns
+    // the board on before any firmware exists to have an opinion. Comparing this
+    // against the clock does distinguish them: a real wake boots seconds after
+    // its alarm, a stale flag is minutes or days past.
+    //
+    // ALARM1 stores only second/minute/hour/day-of-month, so the month and year
+    // come from the current time; a target that lands in the future is resolved
+    // to the previous month. Needs a trusted clock and returns false without one.
+    bool read_alarm(uint32_t& epoch);
 
   private:
     bool rd(uint8_t reg, uint8_t* buf, uint8_t n);

@@ -144,6 +144,29 @@ uint32_t dl_wifi_last_station_ms = 0;
 // the high-side respin.
 const char* const DL_GV_GPS_HOURS = "gps_hours";   // persisted, 0 = never
 const char* const DL_GV_LOG_SECS  = "log_secs";    // persisted logging interval
+
+// --- Duty cycling -----------------------------------------------------------
+// Runtime, persisted, and OFF by default. A build flag would be simpler, but
+// turning duty cycling off again would then mean reflashing - and reflashing
+// needs the board awake and reachable, which is exactly what it stops being when
+// this misbehaves. Off by default so a freshly flashed board never sleeps until
+// somebody asks it to.
+const char* const DL_GV_SLEEP = "sleep_on";
+bool     duty_sleep_enabled = false;
+bool     duty_sample_done   = false;   // at least one row written since this wake
+H4_TIMER duty_window_timer  = nullptr;
+H4_TIMER duty_retry_timer   = nullptr;
+// How long to wait before re-testing a blocked sleep. Short enough that the board
+// goes down promptly once WiFi drops, long enough not to spam the console.
+const uint32_t DL_SLEEP_RETRY_MS = 30000;
+// How long after a duty-cycled wake to take the measurement. Long enough for the
+// sensors probed at boot to have settled, short enough that the wake stays short.
+const uint32_t DL_DUTY_FIRST_SAMPLE_MS = 3000;
+// How recently Alarm1 must have been due for A1F to count as a genuine wake
+// rather than a flag left standing from a previous cycle. A real wake reaches
+// the check about two seconds after its alarm; this is generous against a slow
+// boot without being wide enough to mistake an old flag for a fresh one.
+const uint32_t DL_ALARM_RECENT_S = 60;
 const uint32_t DL_GPS_HOURS_DEFAULT   = 24;
 const uint32_t DL_GPS_WINDOW_MAX_MS   = 300000;    // give up on a fix after 5 min
 bool     gps_window_open   = false;

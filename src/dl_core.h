@@ -143,6 +143,56 @@ uint32_t rtc_record_crc(const RtcRestartRecord& record) {
   return record.magic ^ record.version ^ record.epoch ^ record.sample_counter ^ record.reason ^ 0xA5A55A5AUL;
 }
 
+// ---------------------------------------------------------------------------
+//  Debug log to the card
+//
+//  For tests where BOTH cables are unplugged - the battery/duty-cycle run in
+//  particular - the SD card is the only witness. This appends one timestamped
+//  line per event to dbg.csv, and it goes through sd.write_data(), which opens,
+//  prints, flushes and closes on every call. That is slow and deliberately so:
+//  the whole point is a run that ends with the rail being cut, and anything held
+//  in a buffer at that moment is lost.
+//
+//  Compiled out entirely when DL_DEBUG_LOG is 0 - a macro, not an empty
+//  function, so neither the strings nor the formatting survive into a production
+//  binary. Set it in platformio.ini.
+//
+//  Kept rather than deleted after the test: the next hardware question will want
+//  exactly this, and rebuilding it under time pressure is how detail gets lost.
+// ---------------------------------------------------------------------------
+#if DL_DEBUG_LOG
+void dl_dbg(const char* fmt, ...) {
+  char body[160];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(body, sizeof(body), fmt, args);
+  va_end(args);
+
+  // Wall clock where there is one. Uptime is logged alongside regardless,
+  // because it is the only thing that distinguishes two wakes that the DS3231
+  // would stamp identically, and it restarts at every wake - which is itself the
+  // evidence that a power cut happened.
+  char when[24];
+#if DL_BOARD_COSIME
+  uint32_t epoch = 0;
+  if (ds3231_present && rtc.read(epoch)) format_utc_timestamp(epoch, when, sizeof(when));
+  else strncpy(when, "no-clock", sizeof(when));
+#else
+  strncpy(when, "no-clock", sizeof(when));
+#endif
+  when[sizeof(when) - 1] = '\0';
+
+  char line[224];
+  snprintf(line, sizeof(line), "%s,%lu,%s", when, (unsigned long)millis(), body);
+  // 60, not 0: write_data() sizes its free-space check as 86400/logFreq_s.
+  sd.write_data("dbg.csv", "utc,uptime_ms,event", line, 60);
+  Serial.print(F("[dbg] "));
+  Serial.println(body);
+}
+#else
+#define dl_dbg(...) do {} while (0)
+#endif
+
 // Year-range sanity for a clock that did not come from GPS - the ESP8266 RTC
 // record, or the COSIME DS3231. Deliberately the same window the GPS path uses,
 // so a persisted clock cannot seed the logger with a date that GPS itself would

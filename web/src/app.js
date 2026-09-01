@@ -310,10 +310,17 @@ function renderStatus(s) {
       if (tab) tab.hidden = false;
       if (document.activeElement !== $('sched-log')) $('sched-log').value = s.sched.log;
       if (document.activeElement !== $('sched-gps')) $('sched-gps').value = s.sched.gpsh;
+      if (document.activeElement !== $('sched-sleep')) $('sched-sleep').checked = !!s.sched.sleep;
+      $('sched-sleep-state').textContent =
+        s.sched.alwayson ? 'interval too short to sleep'
+      : s.sched.sleep    ? 'woke on ' + s.sched.woke
+                         : 'staying awake';
       $('sched-hint').textContent =
         (s.sched.alwayson
           ? 'Always on: this interval is too short to hand over to the clock.'
-          : 'Eligible to sleep between samples once duty cycling is enabled.')
+          : s.sched.sleep
+            ? 'Sleeping between samples. Reachable only during a wake window.'
+            : 'Eligible to sleep between samples once duty cycling is enabled.')
         + (s.sched.gpswin ? ' GPS window is open.' : '');
     }
     out.push(card('Battery', power));
@@ -492,7 +499,18 @@ function initCal() {
       if (v === '') { toast('Enter a GPS interval first'); return null; }
       return ['gpsevery', v];
     }],
-    ['sched-gps-now', function () { return ['gpsnow']; }]
+    ['sched-gps-now', function () { return ['gpsnow']; }],
+    /* Confirm before enabling: once the board sleeps, the only way to reach it
+       outside a wake window is to walk over and press the wake button. */
+    ['sched-sleep', function () {
+      var on = $('sched-sleep').checked;
+      if (on && !confirm('Sleep between samples? The logger will power itself '
+                       + 'down and only be reachable during a wake window.')) {
+        $('sched-sleep').checked = false;
+        return null;
+      }
+      return ['sleep', on ? '1' : '0'];
+    }]
   ].forEach(function (e) {
     var el = $(e[0]);
     if (!el) return;
