@@ -138,12 +138,28 @@ const uint32_t DL_WIFI_IDLE_MS = 120000;
 uint32_t dl_wifi_last_station_ms = 0;
 
 // --- GPS scheduling ---------------------------------------------------------
-// The FET is held on permanently (see initVariant), so a "window" governs when we
-// LISTEN, not when the receiver is powered. That still buys back the loop time
-// and I2C traffic of the 4 Hz poll; it does not buy back GPS power, which needs
-// the high-side respin.
+// A "window" is a bounded hunt for a fix. For the UART GPS on J11 it also governs
+// power: the receiver is grounded only while a window is due or open (see
+// dl_gps_uart_power). The Qwiic GPS on J12 cannot be switched off on this board
+// revision, so for it a window governs only when we listen.
 const char* const DL_GV_GPS_HOURS = "gps_hours";   // persisted, 0 = never
+// Epoch of the last window ATTEMPT, fix or not. Persisted because a duty-cycled
+// board reboots every few minutes, so no RAM timer ever reaches 24 h - scheduling
+// has to be done against the wall clock. Recording attempts rather than fixes is
+// what stops a unit with no sky view from holding a five-minute window open on
+// every single wake.
+const char* const DL_GV_GPS_LAST = "gps_last";
 const char* const DL_GV_LOG_SECS  = "log_secs";    // persisted logging interval
+
+// Which pin the UART GPS talks on and at what rate. Discovered once by
+// GPS::detect() and then remembered, because a full sweep is eight combinations
+// at about a second each - fine on a bench, ruinous on a five-second wake.
+const char* const DL_GV_GPS_RX   = "gps_rx";
+const char* const DL_GV_GPS_BAUD = "gps_baud";
+// How long to listen on each candidate pin/baud before moving on. A 1 Hz module
+// emits a sentence every second, so anything much under this reports a false
+// negative on hardware that is present and working.
+const uint16_t DL_GPS_DETECT_MS = 1300;
 
 // --- Duty cycling -----------------------------------------------------------
 // Runtime, persisted, and OFF by default. A build flag would be simpler, but
@@ -200,10 +216,21 @@ bool dl_safe_mode = false;
 #define DL_IN_SAFE_MODE dl_safe_mode
 const uint32_t DL_GPS_HOURS_DEFAULT   = 24;
 const uint32_t DL_GPS_WINDOW_MAX_MS   = 300000;    // give up on a fix after 5 min
+// The M8N needs about a second after its ground is connected before the first
+// NMEA sentence. Listening sooner would call a healthy receiver absent.
+const uint32_t DL_GPS_SETTLE_MS       = 1000;
+// How often an always-on board (duty cycling off) asks "is a window due?". A
+// duty-cycled board asks once per wake instead.
+const uint32_t DL_GPS_DUE_CHECK_MS    = 600000;
 bool     gps_window_open   = false;
 uint32_t gps_window_start_ms = 0;
 H4_TIMER gps_window_timer  = nullptr;
 H4_TIMER gps_schedule_timer = nullptr;
+bool     gps_due           = false;   // decided once per boot, before the probe
+const char* gps_due_why    = "";      // short reason, for the console and dbg.csv
+uint32_t gps_power_on_ms   = 0;       // 0 = receiver unpowered
+bool     gps_seen          = false;   // answered at least once this boot
+char     gps_boot_note[64] = "";      // probe result, logged after the BOOT line
 
 // --- Logging interval -------------------------------------------------------
 // Runtime-settable; MEASUREMENT_INTERVAL stays the compile-time default so an

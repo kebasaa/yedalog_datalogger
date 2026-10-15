@@ -43,6 +43,15 @@
 #define DL_PIN_SD_MISO   13
 #define DL_PIN_BATT       1     // ADC1_CH0, behind a 4k7/4k7 divider
 #define DL_PIN_GPS_PWR   17     // PWR_SW1: low-side FET grounding the Qwiic GPS
+#define DL_PIN_GPS2_PWR  18     // PWR_SW2: same again for J11 (Ext_2), the UART GPS
+// J11 (Ext_2) carries the u-blox M8N: pin 1 is GROUND, switched by U8B from
+// PWR_SW2 above; pin 2 is +3.3V; pins 3 and 4 are GPIO6 and GPIO7. Which of the
+// two is the ESP32's RX is discovered at runtime rather than assumed - see
+// GPS::detect(). Leaving PWR_SW2 low means the receiver has no ground and reads
+// as silence, which is indistinguishable from a wiring fault; the Qwiic GPS lost
+// an afternoon to exactly that on the first COSIME boot.
+#define DL_PIN_GPS_RX_A   6
+#define DL_PIN_GPS_RX_B   7
 #define DL_PIN_PG        14     // charger power-good, open drain, active low
 #define DL_PIN_MUX_A0    38     // TCA9548A address select - see dl_mux_address_begin
 #define DL_PIN_MUX_A1    47
@@ -136,8 +145,17 @@ extern "C" void initVariant() {
   // keep loading, or holding, a bus that also carries the DS3231 and the
   // TCA9548A. A held SDA there hangs everything in a way no soft reset clears.
   // Nothing in this firmware calls dl_gps_power(false); see the note there.
+  // (J11's switch, PWR_SW2, is different and IS switched - see below.)
   pinMode(DL_PIN_GPS_PWR, OUTPUT);
   digitalWrite(DL_PIN_GPS_PWR, HIGH);
+
+  // PWR_SW2 is the opposite case: driven LOW, and switched at runtime. J11 is not
+  // on the I2C bus, so opening its ground strands nothing - provided the UART pins
+  // are floated first (GPS::end()). Defined here for the same no-pull-down reason
+  // as PWR_SW1: left floating, the gate decides for itself whether the receiver
+  // is on. It is off until a GPS window is due - see dl_gps_uart_power().
+  pinMode(DL_PIN_GPS2_PWR, OUTPUT);
+  digitalWrite(DL_PIN_GPS2_PWR, LOW);
 }
 #endif
 
@@ -191,6 +209,27 @@ inline void dl_gps_power(bool on) {
 #if DL_BOARD_COSIME
   pinMode(DL_PIN_GPS_PWR, OUTPUT);
   digitalWrite(DL_PIN_GPS_PWR, on ? HIGH : LOW);
+#else
+  (void)on;
+#endif
+}
+
+// J11, the UART GPS. Switched for real, unlike J12 above: nothing else shares
+// the connector's signals, so opening the ground removes the receiver's power
+// instead of rerouting it through a bus. Grounded only while a GPS window is due
+// or open - the M8N draws ~25 mA, five times the duty-cycled average of the rest
+// of the board.
+//
+// This was missing entirely at first: dl_gps_power() above drove both switches,
+// nothing ever called it, and PWR_SW2 floated. The receiver had no ground, read
+// as silence, and detection reported "not fitted" for a module that was wired
+// correctly.
+//
+// Callers float the UART pins (GPS::end()) BEFORE switching off.
+inline void dl_gps_uart_power(bool on) {
+#if DL_BOARD_COSIME
+  pinMode(DL_PIN_GPS2_PWR, OUTPUT);
+  digitalWrite(DL_PIN_GPS2_PWR, on ? HIGH : LOW);
 #else
   (void)on;
 #endif

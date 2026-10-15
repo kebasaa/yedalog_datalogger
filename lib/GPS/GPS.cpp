@@ -5,7 +5,9 @@
 //#include "Arduino.h"
 #include "GPS.h"
 
+#if !DL_GPS_UART
 I2CGPS myI2CGPS;
+#endif
 
 TinyGPSPlus gps_interpreter;
 
@@ -43,6 +45,103 @@ struct BusGuard {
 };
 #endif
 
+#if DL_GPS_UART
+// UART1. UART0 is the console and UART2 does not exist on every S3 variant.
+// Hardware, not EspSoftwareSerial: bit-banging would burn CPU on every wake of a
+// duty-cycled logger for no benefit, since the pins are free anyway.
+static HardwareSerial gpsSerial(1);
+
+// The ESP32 core's default is 256 bytes. At 9600 baud about 240 bytes arrive
+// between two 250 ms polls, and a u-blox emits its NMEA set as one burst, so the
+// default overflows and whole sentences are lost - including the RMC that carries
+// the time. Has to be set before begin(); afterwards it is silently ignored.
+static const size_t GPS_RX_BUFFER = 1024;
+
+void GPS::configure(int rxPin, int txPin, uint32_t baud){
+  _rx = rxPin; _tx = txPin; _baud = baud;
+}
+
+// Drain whatever has arrived into the interpreter. Shared by init() and detect().
+static void gps_drain(HardwareSerial& port){
+  while(port.available()) gps_interpreter.encode(port.read());
+}
+
+bool GPS::detect(const int* rxPins, size_t nRx,
+                 const uint32_t* bauds, size_t nBauds,
+                 uint16_t listen_ms, int& rxFound, uint32_t& baudFound){
+  for(size_t r = 0; r < nRx; ++r){
+    for(size_t b = 0; b < nBauds; ++b){
+      gpsSerial.end();
+      gpsSerial.setRxBufferSize(GPS_RX_BUFFER);
+      // RX only while probing. Driving TX into whatever is on the other pin
+      // before we know which is which would be impolite at best.
+      gpsSerial.begin(bauds[b], SERIAL_8N1, rxPins[r], -1);
+      uint32_t before = gps_interpreter.passedChecksum();
+      uint32_t start  = millis();
+      while((uint32_t)(millis() - start) < listen_ms){
+        gps_drain(gpsSerial);
+        if(gps_interpreter.passedChecksum() > before){
+          rxFound = rxPins[r]; baudFound = bauds[b];
+          _rx = rxFound; _baud = baudFound;
+          _begun = true; error_status = 0;
+          return true;
+        }
+        delay(5);
+      }
+    }
+  }
+  gpsSerial.end();
+  return false;
+}
+
+bool GPS::init(){
+  if(_rx < 0 || _baud == 0) { error_status = 1; return false; }
+  gpsSerial.end();
+  gpsSerial.setRxBufferSize(GPS_RX_BUFFER);
+  gpsSerial.begin(_baud, SERIAL_8N1, _rx, _tx);
+  // Poll-safe from here whether or not a receiver answers, which is what _begun
+  // means - the same contract the I2C path documents below.
+  _begun = true;
+
+  // A UART has no address to probe, so presence has to be heard rather than
+  // asked for. Require a checksummed sentence: bytes alone would call a wrong
+  // baud rate a success. One second covers a 1 Hz module's sentence interval
+  // with a little margin.
+  uint32_t before = gps_interpreter.passedChecksum();
+  uint32_t start  = millis();
+  while((uint32_t)(millis() - start) < 1200){
+    gps_drain(gpsSerial);
+    if(gps_interpreter.passedChecksum() > before){ error_status = 0; return true; }
+    delay(5);
+  }
+  error_status = 1;
+  return false;
+}
+
+void GPS::end(){
+  gpsSerial.end();
+  if(_rx >= 0) pinMode(_rx, INPUT);
+  if(_tx >= 0) pinMode(_tx, INPUT);
+  _begun = false;
+}
+
+uint32_t GPS::update_values(uint16_t max_ms, uint16_t max_chars){
+  if(!_begun) return 0;      // init() never ran: nothing to read from
+  uint32_t chars = 0;
+  uint32_t start_ms = millis();
+  _last_poll_timed_out = false;
+  while(gpsSerial.available()){
+    gps_interpreter.encode(gpsSerial.read());
+    chars++;
+    if ((max_chars > 0 && chars >= max_chars) ||
+        (max_ms > 0 && (millis() - start_ms) >= max_ms)) {
+      _last_poll_timed_out = gpsSerial.available();
+      break;
+    }
+  }
+  return chars;
+}
+#else
 bool GPS::init(){
 #if I2C_MULTI
   BusGuard guard(_mux, _mux_bus);
@@ -76,6 +175,7 @@ uint32_t GPS::update_values(uint16_t max_ms, uint16_t max_chars){
   }
   return chars;
 }
+#endif
 
 bool GPS::pollTimedOut(void){
   return _last_poll_timed_out;

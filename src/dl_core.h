@@ -272,6 +272,9 @@ bool is_gps_epoch_sane(uint32_t gps_epoch, uint32_t now_ms) {
   return true;
 }
 
+#if DL_BOARD_COSIME
+bool isGPSLocationFresh();
+#endif
 uint32_t calculated_timestamp_epoch(bool gps_time_fresh, bool gps_time_sane_now, uint32_t now_ms, const char** source) {
 #if USE_GPS
   if (gps_time_fresh && gps_time_sane_now) {
@@ -294,7 +297,12 @@ uint32_t calculated_timestamp_epoch(bool gps_time_fresh, bool gps_time_sane_now,
     // real date instead of waiting for a fix. Fenced to COSIME on purpose: the
     // 8266 persists to RTC user memory only on manual settime and on the hard
     // fault path, and widening that is a separate decision from adding a DS3231.
-    if (!rtc_ever_synced || (uint32_t)(now_ms - rtc_last_sync_ms) >= RTC_SYNC_INTERVAL_MS) {
+    //
+    // Only on a POSITION fix. A u-blox reports time from its first satellite,
+    // before it has a solution, and that time can be seconds out - good enough
+    // to stamp a row, not to set the clock every later row is stamped from.
+    if (isGPSLocationFresh() &&
+        (!rtc_ever_synced || (uint32_t)(now_ms - rtc_last_sync_ms) >= RTC_SYNC_INTERVAL_MS)) {
       write_rtc_restart_record(gps_epoch, RTC_REASON_GPS_SYNC);
       rtc_ever_synced = true;
       rtc_last_sync_ms = now_ms;

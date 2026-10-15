@@ -333,6 +333,15 @@ Serial.print(F("- MicroSD:                  "));
     Serial.print(F("- Wake cause:               "));
     Serial.println(woke_on_alarm ? F("DS3231 alarm") : F("button or power-on"));
   }
+#if USE_GPS
+  // Does this wake hunt for a fix? Decided once, here, as soon as the clock is
+  // known - and before the probe, because a wake with no window due leaves the
+  // receiver unpowered and never touches it. That is what keeps the GPS from
+  // costing every five-second wake a second or more of listening, or a ten-second
+  // sweep when nothing is fitted.
+  gps_due = dl_gps_window_due(rtc_time_valid ? rtc_boot_epoch : 0, &gps_due_why);
+  if (gps_due) dl_gps_power_on();
+#endif
 #endif
 
   // i2c multiplexer
@@ -353,11 +362,24 @@ Serial.print(F("- MicroSD:                  "));
   // FET opens the GPS's ground while +3V3 and the bus pull-ups stay connected, so
   // the part back-powers instead of switching off.
 #if USE_GPS
+#if DL_BOARD_COSIME
+  // UART GPS on J11 (or the Qwiic one on J12 in a DL_GPS_UART=0 build). The
+  // UART one is not on the I2C bus, so a stuck bus is irrelevant to it.
+  Serial.print(DL_GPS_UART ? F("  - u-blox GPS (UART):      ")
+                           : F("  - XA1110 GPS:             "));
+  if (gps_due) {
+    dl_gps_probe(gps_boot_note, sizeof(gps_boot_note));
+    Serial.println(gps_boot_note);
+  } else {
+    Serial.printf("Off - no window due (%s)\n", gps_due_why);
+  }
+#else
   Serial.print(F("  - XA1110 GPS:             "));
   gps_present = i2c_bus_ok && gps.init();
   Serial.println(!i2c_bus_ok ? F("Skipped (bus stuck)")
                             : gps_present ? F("Success") : F("Failed (not fitted?)"));
   dl_i2c_apply_limits();   // SparkFun_I2C_GPS calls Wire.begin(): resets the limit
+#endif
 #endif
 
 // Creates the list of everything that can be calibrated
@@ -490,11 +512,10 @@ Serial.print(F("- MicroSD:                  "));
   // GPS is slow to power up, or plugged in later, still gets found, without paying
   // an absent-device I2C timeout four times a second in the meantime.
 #if DL_BOARD_COSIME
-  // Windowed rather than continuous. dl_gps_window_open() owns the poll timer and
-  // closes the window on the first fresh, sane fix - so an always-on board still
-  // gets its time and position promptly, then stops paying 4 Hz of I2C traffic
-  // and loop time for a receiver that has already answered.
-  auto gps_start_polling = [](){ dl_gps_window_open(); };
+  // Windowed rather than continuous, and opened further down - after safe mode
+  // has been decided, which this point in the boot is too early to know. No slow
+  // re-probe either: the window schedule (dl_gps_schedule_apply) is the re-probe,
+  // once per interval instead of once a minute.
 #else
   // Drain the GPS FIFO in bounded slices. This keeps Wi-Fi, the web UI and the
   // sensor sampler responsive even when the GPS delivers a burst of NMEA data.
@@ -507,7 +528,6 @@ Serial.print(F("- MicroSD:                  "));
       if (gps.pollTimedOut()) gps_poll_timeout_count++;
     });
   };
-#endif
 
   // Safe mode skips the GPS window for the same reason it skips the AP: after
   // repeated short boots, do less, not more.
@@ -525,6 +545,7 @@ Serial.print(F("- MicroSD:                  "));
       gps_start_polling();
     });
   }
+#endif
 #endif
 
 #if DL_BOARD_COSIME
@@ -559,7 +580,9 @@ Serial.print(F("- MicroSD:                  "));
 #if USE_GPS
     // A board whose whole purpose right now is to acquire a time should keep
     // asking. One window gives up after DL_GPS_WINDOW_MAX_MS.
-    if (dl_setup_mode && !DL_IN_SAFE_MODE && gps_present && !gps_window_open) dl_gps_window_open();
+    // gps_seen, not gps_present: the receiver is switched off between windows,
+    // and re-asking for one that never answered would sweep every 5 s.
+    if (dl_setup_mode && !DL_IN_SAFE_MODE && gps_seen && !gps_window_open) dl_gps_request("setup");
 #endif
     if (!h4wifi.apIsUp()) return;
     // Never time the AP out during setup. Two minutes is easily missed by
@@ -696,6 +719,11 @@ Serial.print(F("- MicroSD:                  "));
          (unsigned long)log_interval_s,
          bat.is_battery_present() ? "present" : "absent",
          ctl, sta, a1[0], a1[1], a1[2], a1[3]);
+#if USE_GPS
+  // Only on wakes that hunt. A "not due" line on every five-minute wake would
+  // bury the one a day that matters.
+  if (gps_due) dl_dbg("GPS due (%s): %s", gps_due_why, gps_boot_note);
+#endif
 
   // The one power configuration that cannot work, said once rather than left to
   // be rediscovered: this charger feeds the system load from its input and relies
@@ -713,9 +741,9 @@ Serial.print(F("- MicroSD:                  "));
   // deliberately - nobody is there, and the board is already awake in this
   // state, so the radio would just double the drain waiting for no one.
   //
-  // The GPS half of this needs no code: dl_gps_window_open() is already called
-  // below whenever gps_present, so a fitted receiver starts hunting at boot and
-  // disciplines the DS3231 the moment a fresh, sane fix lands.
+  // The GPS half of this needs no code: with no clock a window is always due
+  // (dl_gps_window_due), so a fitted receiver starts hunting just below and
+  // disciplines the DS3231 the moment it has a position fix.
   if (!woke_on_alarm && !rtc_time_valid) {
     dl_setup_mode = true;
     // Count consecutive short boots on this path only. If the last few boots all
@@ -745,6 +773,22 @@ Serial.print(F("- MicroSD:                  "));
     // trade for saving one second.
     h4.once(DL_SETUP_WIFI_DELAY_MS, [](){ dl_wifi_set(true); });
   }
+
+#if USE_GPS
+  // Before dl_duty_arm(), so the window is already holding the board when the
+  // first sleep attempt is made.
+  if (gps_due) {
+    if (gps_present && !dl_safe_mode) {
+      dl_gps_window_open(gps_due_why);
+    } else {
+      // Due but nothing answered (or safe mode): count it as this interval's
+      // attempt, so an absent receiver costs one probe per interval rather than
+      // one per wake, and cut its power.
+      if (!gps_present) dl_gps_mark_tried();
+      dl_gps_power_off();
+    }
+  }
+#endif
 
   dl_duty_arm();
 #else

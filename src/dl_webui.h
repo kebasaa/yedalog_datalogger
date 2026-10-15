@@ -279,9 +279,118 @@ void dl_button_poll() {
 }
 
 // --- GPS fix windows ------------------------------------------------------
-// Open a window: start polling and light the LED solid until a fix arrives or
-// the window times out. Closing it stops the polling, NOT the receiver - the FET
-// stays on for the reasons in initVariant().
+// A window is a bounded hunt for a fix: ground the receiver (J11), find it if
+// this boot has not already, poll it, and give up after DL_GPS_WINDOW_MAX_MS.
+// On a fix the logger takes a row on the spot - that row is what carries the
+// position into the CSV and the time into the DS3231 - and the receiver is
+// switched off again.
+//
+// Scheduled against the wall clock, not a RAM timer: a duty-cycled board
+// reboots every few minutes, so an h4.every(24 h) never fires. The first version
+// did exactly that, and opened a window on every boot instead.
+void processData(void);
+void dl_try_sleep();
+
+// The DS3231's time if it can be trusted, else 0.
+uint32_t dl_rtc_now_epoch() {
+  uint32_t now = 0;
+  if (!ds3231_present || rtc.lost_power() || !rtc.read(now) || !is_rtc_epoch_sane(now)) return 0;
+  return now;
+}
+
+// Record a window attempt, fix or not. Skipped without a trusted clock - there
+// is nothing to measure the next interval from, and a clockless board is due
+// anyway.
+void dl_gps_mark_tried() {
+  uint32_t now = dl_rtc_now_epoch();
+  if (now) h4_gvSetInt(DL_GV_GPS_LAST, (int)now, true);
+}
+
+// Is a scheduled window due? now_epoch == 0 means no trusted clock, which is
+// always due: getting a clock is the one thing the GPS can do that nothing else
+// on an unattended board can.
+bool dl_gps_window_due(uint32_t now_epoch, const char** why) {
+  uint32_t hours = h4_gvExists(DL_GV_GPS_HOURS) ? (uint32_t)h4_gvGetInt(DL_GV_GPS_HOURS)
+                                                : DL_GPS_HOURS_DEFAULT;
+  if (!now_epoch)                    { *why = "no clock";         return true;  }
+  if (!hours)                        { *why = "disabled";         return false; }
+  if (!h4_gvExists(DL_GV_GPS_LAST))  { *why = "never tried";      return true;  }
+  uint32_t last = (uint32_t)h4_gvGetInt(DL_GV_GPS_LAST);
+  if (now_epoch < last)              { *why = "clock went back";  return true;  }
+  if (now_epoch - last >= hours * 3600UL) { *why = "interval elapsed"; return true; }
+  *why = "not due";
+  return false;
+}
+
+void dl_gps_power_on() {
+#if DL_GPS_UART
+  if (gps_power_on_ms) return;
+  dl_gps_uart_power(true);
+  gps_power_on_ms = millis() | 1;   // never 0, which means "off"
+#endif
+}
+
+// UART first, ground second - see GPS::end(). gps_present drops with the power:
+// it means "answering now", and the next window re-finds the receiver from the
+// saved pin and baud in about a second.
+void dl_gps_power_off() {
+#if DL_GPS_UART
+  if (!gps_power_on_ms) return;
+  gps.end();
+  dl_gps_uart_power(false);
+  gps_power_on_ms = 0;
+  gps_present = false;
+#endif
+}
+
+// Find the receiver; note gets a one-line result. The first boot that sees it
+// sweeps both pins and four baud rates and saves the answer, so every later
+// probe only confirms what is remembered.
+bool dl_gps_probe(char* note, size_t n) {
+#if USE_GPS
+#if DL_GPS_UART
+  dl_gps_power_on();
+  while ((uint32_t)(millis() - gps_power_on_ms) < DL_GPS_SETTLE_MS) delay(10);
+  int      rx   = h4_gvExists(DL_GV_GPS_RX)   ? h4_gvGetInt(DL_GV_GPS_RX)   : -1;
+  uint32_t baud = h4_gvExists(DL_GV_GPS_BAUD) ? (uint32_t)h4_gvGetInt(DL_GV_GPS_BAUD) : 0;
+  if (rx >= 0 && baud) {
+    // Known good from a previous boot: the other candidate pin is TX.
+    gps.configure(rx, rx == DL_PIN_GPS_RX_A ? DL_PIN_GPS_RX_B : DL_PIN_GPS_RX_A, baud);
+    gps_present = gps.init();
+    if (gps_present) snprintf(note, n, "Success (RX=GPIO%d, %lu baud)", rx, (unsigned long)baud);
+  }
+  if (!gps_present) {
+    // Either nothing remembered, or what was remembered stopped working - a
+    // receiver swapped, or the connector moved. Sweep, and remember the answer.
+    static const int      cand_rx[]   = { DL_PIN_GPS_RX_A, DL_PIN_GPS_RX_B };
+    static const uint32_t cand_baud[] = { 9600, 38400, 115200, 4800 };
+    int found_rx = -1; uint32_t found_baud = 0;
+    if (gps.detect(cand_rx, 2, cand_baud, 4, DL_GPS_DETECT_MS, found_rx, found_baud)) {
+      gps.configure(found_rx,
+                    found_rx == DL_PIN_GPS_RX_A ? DL_PIN_GPS_RX_B : DL_PIN_GPS_RX_A,
+                    found_baud);
+      h4_gvSetInt(DL_GV_GPS_RX,   found_rx,        true);
+      h4_gvSetInt(DL_GV_GPS_BAUD, (int)found_baud, true);
+      gps_present = true;
+      snprintf(note, n, "Found (RX=GPIO%d, %lu baud, saved)", found_rx, (unsigned long)found_baud);
+    } else {
+      snprintf(note, n, "Failed (not fitted?)");
+    }
+  }
+#else
+  gps_present = i2c_bus_ok && gps.init();
+  snprintf(note, n, "%s", !i2c_bus_ok ? "Skipped (bus stuck)"
+                         : gps_present ? "Success" : "Failed (not fitted?)");
+  dl_i2c_apply_limits();   // SparkFun_I2C_GPS calls Wire.begin(): resets the limit
+#endif
+  if (gps_present) gps_seen = true;
+  return gps_present;
+#else
+  snprintf(note, n, "not compiled in");
+  return false;
+#endif
+}
+
 void dl_gps_window_close(const char* why) {
   if (!gps_window_open) return;
   gps_window_open = false;
@@ -291,10 +400,28 @@ void dl_gps_window_close(const char* why) {
 #endif
   dl_led_gps_on = false;
   dl_led_update();
+  dl_gps_mark_tried();
+  // Except in setup mode with still no clock: the setup loop reopens a window
+  // within 5 s, and cutting power in between would throw away whatever the
+  // receiver had acquired so far - every retry a cold start, and a receiver that
+  // needs more than one window's worth of sky would never get there.
+  if (!(dl_setup_mode && !gps_boot_locked)) dl_gps_power_off();
   dl_notify("GPS window closed (%s)", why);
+  // Satellites and character count say WHY a timeout timed out: no characters
+  // is a wiring or power fault, characters with 0 satellites is no sky.
+  dl_dbg("GPS window closed: %s after %lu s (sats=%lu, chars=%lu)", why,
+         (unsigned long)((millis() - gps_window_start_ms) / 1000UL),
+         (unsigned long)gps.satellites(), (unsigned long)gps.charsProcessed());
+  // The window may have been the only thing keeping a duty-cycled board up, so
+  // let it go now rather than at the next 30 s retry. dl_try_sleep() re-checks
+  // everything, and a pending human window (duty_window_timer) is left alone.
+  if (duty_sleep_enabled && !duty_window_timer) {
+    if (duty_retry_timer) h4.cancel(duty_retry_timer);
+    duty_retry_timer = h4.once(1, [](){ duty_retry_timer = nullptr; dl_try_sleep(); });
+  }
 }
 
-void dl_gps_window_open() {
+void dl_gps_window_open(const char* why) {
 #if USE_GPS
   if (gps_window_open) { dl_notify("GPS window already open"); return; }
   if (!gps_present) {
@@ -306,39 +433,87 @@ void dl_gps_window_open() {
   gps_window_start_ms = millis();
   dl_led_gps_on = true;
   dl_led_update();
-  dl_notify("GPS window open - hunting a fix");
+  dl_notify("GPS window open (%s) - hunting a fix", why);
+  dl_dbg("GPS window open: %s", why);
   if (!gps_poll_timer) {
     gps_poll_timer = h4.every(GPS_POLL_INTERVAL_MS, [](){
       if (gps_quarantine_active) return;
       uint32_t chars = gps.update_values(GPS_SLICE_MAX_MS, GPS_SLICE_MAX_CHARS);
       gps_chars_since_sample += chars;
       if (gps.pollTimedOut()) gps_poll_timeout_count++;
-      // A fresh, sane fix is the window's whole purpose. calculated_timestamp_epoch()
-      // has already disciplined the DS3231 by the time we see this.
-      if (isGPSTimeFresh() && isGPSTimeSane(millis())) dl_gps_window_close("fix acquired");
+      // A POSITION fix, not just a time. A u-blox reports the time from its
+      // first satellite, before it has a solution, so time alone can be written
+      // into the DS3231 several seconds wrong. A position fix cannot.
+      if (!(isGPSTimeFresh() && isGPSTimeSane(millis()) && isGPSLocationFresh())) return;
+      uint32_t was = dl_rtc_now_epoch();
+      uint32_t fix = gps_epoch_now();
+      dl_dbg("GPS fix after %lu s: %lu sats, hdop %.1f",
+             (unsigned long)((millis() - gps_window_start_ms) / 1000UL),
+             (unsigned long)gps.satellites(), gps.hdop());
+      // Log a row now, while the position is fresh: the receiver is switched off
+      // below, so this is the row that puts the position in the CSV. The same
+      // pass disciplines the DS3231 (calculated_timestamp_epoch), and clearing
+      // rtc_ever_synced makes sure it does so on every window, not once per day
+      // of uptime - a duty-cycled board has no uptime to speak of.
+      rtc_ever_synced = false;
+      processData();
+      if (was) dl_dbg("DS3231 was %ld s off GPS - corrected", (long)was - (long)fix);
+      else     dl_dbg("DS3231 set from GPS (had no trusted time)");
+      dl_gps_window_close("fix");
     });
   }
   gps_window_timer = h4.once(DL_GPS_WINDOW_MAX_MS, [](){
     gps_window_timer = nullptr;
-    dl_gps_window_close("timed out");
+    dl_gps_window_close("timeout");
   });
 #else
+  (void)why;
   dl_notify("GPS support is not compiled in");
 #endif
+}
+
+// Ground the receiver, find it if this boot has not, and open a window. The
+// probe waits out the receiver's start-up on a timer rather than inline, so a
+// press of the web UI button gets its answer back at once.
+void dl_gps_request(const char* why) {
+  if (gps_window_open) { dl_notify("GPS window already open"); return; }
+  if (gps_present) { dl_gps_window_open(why); return; }
+  dl_gps_power_on();
+  dl_notify("GPS powered - looking for the receiver");
+  h4.once(DL_GPS_SETTLE_MS, [why](){
+    char note[64];
+    bool ok = dl_gps_probe(note, sizeof(note));
+    dl_notify("GPS: %s", note);
+    dl_dbg("GPS probe (%s): %s", why, note);
+    if (ok) { dl_gps_window_open(why); return; }
+    dl_gps_mark_tried();
+    dl_gps_power_off();
+  });
 }
 
 // gpsnow - the "Get GPS now" button, and a console command by the same name.
 uint32_t gpsnow_cmd(std::vector<std::string> vs) {
   (void)vs;
-  dl_gps_window_open();
+  dl_gps_request("gpsnow");
   return H4_CMD_OK;
 }
 
 // gpsevery/<hours> - 0 disables scheduled windows entirely.
+//
+// The interval is measured from the persisted last attempt (dl_gps_window_due),
+// so it holds across power-offs. What this timer adds is the check itself for a
+// board that never powers off: a duty-cycled one asks once per wake, at boot.
 void dl_gps_schedule_apply(uint32_t hours) {
   if (gps_schedule_timer) { h4.cancel(gps_schedule_timer); gps_schedule_timer = nullptr; }
   if (!hours) { dl_notify("Scheduled GPS windows disabled"); return; }
-  gps_schedule_timer = h4.every(hours * 3600000UL, [](){ dl_gps_window_open(); });
+  gps_schedule_timer = h4.every(DL_GPS_DUE_CHECK_MS, [](){
+    if (gps_window_open) return;
+    const char* why = "";
+    uint32_t now = dl_rtc_now_epoch();
+    // No clock is setup mode's business - it re-asks every 5 s while a human is
+    // there. Here it would just re-probe an absent receiver every 10 minutes.
+    if (now && dl_gps_window_due(now, &why)) dl_gps_request(why);
+  });
   dl_notify("GPS window every %lu h", (unsigned long)hours);
 }
 
@@ -638,6 +813,9 @@ bool dl_sleep_blocked(const char** why) {
   // exactly like a crash, and they have no way to ask for it back except the
   // wake button.
   if (h4wifi.apIsUp())                       { *why = "WiFi is on";                     return true; }
+  // Bounded by DL_GPS_WINDOW_MAX_MS. Without this an alarm wake slept ~5 s in,
+  // and an M8N cold start needs ~30 s - no window would ever have reached a fix.
+  if (gps_window_open)                       { *why = "GPS window open";                return true; }
   return false;
 }
 
