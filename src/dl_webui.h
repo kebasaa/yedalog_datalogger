@@ -60,15 +60,150 @@ void dl_notify(const char* fmt, ...){
 //  all in one go. cal_discard throws the session away instead.
 // ---------------------------------------------------------------------------
 
-// Seconds since midnight, used to check how far apart two calibration steps
-// were. Without a GPS there is no wall clock, so count from power-on instead:
-// the checks only ever look at the difference between two of these.
+// Seconds since power-on, used to check how far apart two calibration steps
+// were. The checks only ever look at the difference between two of these, so a
+// monotonic count is exactly right. It used to be GPS seconds-since-midnight:
+// 0 without a fix, which rejected every span as "less than 10 s after the zero",
+// and wrapping at midnight on top.
 unsigned long calibration_time_s(void){
-#if USE_GPS
-  return(gps.seconds_since_midnight());
-#else
-  return((millis() / 1000UL) % 86400UL);
+  return(millis() / 1000UL);
+}
+
+// ---------------------------------------------------------------------------
+//  What each quantity is measured in, and which calibrations make sense for it
+//
+//  The one place units live. The '@' lines, the status payload and through it
+//  the web page all read from here, so a unit cannot be right in one and wrong
+//  in another.
+//
+//  Pressure is offset-only: nobody can step the air pressure to a second known
+//  value, so a span or a differential calibration of it is not something a user
+//  can actually perform. A zero against a reference barometer gives the offset.
+// ---------------------------------------------------------------------------
+enum : uint8_t { DL_CAL_ZERO = 1, DL_CAL_SPAN = 2, DL_CAL_DIFF = 4 };
+struct DlQtyInfo {
+  const char* name;
+  const char* unit;      // what the sensor reports
+  const char* zero_ref;  // unit of the cal/zero reference
+  const char* span_ref;  // unit of the cal/span reference, "" when there is no span
+  uint8_t     modes;
+  float       diff_min;  // how far apart the differential low and high must be
+};
+static const DlQtyInfo DL_QTY_INFO[] = {
+  {"temperature", "°C",       "°C",       "°C",           DL_CAL_ZERO | DL_CAL_SPAN | DL_CAL_DIFF,   5.0f},
+  {"h2o",         "mmol/mol", "mmol/mol", "°C dew point", DL_CAL_ZERO | DL_CAL_SPAN | DL_CAL_DIFF,   2.0f},
+  {"pressure",    "Pa",       "Pa",       "",             DL_CAL_ZERO,                               0.0f},
+  {"co2",         "ppm",      "ppm",      "ppm",          DL_CAL_ZERO | DL_CAL_SPAN | DL_CAL_DIFF, 100.0f},
+  {"o2",          "mmol/mol", "mmol/mol", "mmol/mol",     DL_CAL_ZERO | DL_CAL_SPAN | DL_CAL_DIFF,  10.0f},
+};
+static const DlQtyInfo DL_QTY_UNKNOWN = {"", "", "", "", 0, 0.0f};
+
+const DlQtyInfo& dl_qty(const String& name){
+  for(const DlQtyInfo& q : DL_QTY_INFO) if(name == q.name) return q;
+  return DL_QTY_UNKNOWN;
+}
+
+// How many sensors of this quantity exist. Not numSensors, which is the largest
+// count of ANY type: one SCD30 next to two BME280s has one co2 sensor, not two.
+int dl_sensor_count(const String& gas){
+#if USE_BME280
+  if(gas == "temperature" || gas == "h2o" || gas == "pressure") return (int)BME_COUNT;
 #endif
+#if USE_SCD30
+  if(gas == "co2") return (int)SCD_COUNT;
+#endif
+#if USE_SEN0465
+  if(gas == "o2") return (int)SEN_COUNT;
+#endif
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+//  Machine-readable output: '@' lines
+//
+//  For programs talking to the logger over USB (tools/calibrator). Each is one
+//  line, "@<type> <JSON object>", so a reader can pick them out of everything
+//  else on the console - [ap] heartbeats, [dbg] lines, GPS chatter - without
+//  parsing prose. Written straight to Serial, piece by piece, NOT built in
+//  dl_api_buf: that buffer is shared with the HTTP handlers, and on the ESP8266
+//  every byte of RAM counts.
+//
+//  Strings passed to str() must not need JSON escaping; callers use fixed names
+//  or run dl_json_escape() first.
+// ---------------------------------------------------------------------------
+
+// About seven significant digits via %.*f (which both cores print reliably),
+// or null for NaN/inf.
+void dl_at_num(float v){
+  if(isnan(v) || isinf(v)){ Serial.print("null"); return; }
+  float a = fabsf(v);
+  int dp = 6;
+  if(a >= 1.0f){ dp = 6 - (int)floorf(log10f(a)); }
+  if(dp < 0) dp = 0;
+  if(dp > 9) dp = 9;
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%.*f", dp, v);
+  Serial.print(buf);
+}
+
+struct DlAt {
+  bool first = true;
+  bool top;
+  // Top-level: "@type {". Nested (type == nullptr): just "{".
+  explicit DlAt(const char* type = nullptr) : top(type != nullptr) {
+    if(top){ Serial.print('@'); Serial.print(type); Serial.print(' '); }
+    Serial.print('{');
+  }
+  void key(const char* k){
+    if(!first) Serial.print(',');
+    first = false;
+    Serial.print('"'); Serial.print(k); Serial.print("\":");
+  }
+  void num(const char* k, float v)       { key(k); dl_at_num(v); }
+  void i(const char* k, long v)          { key(k); Serial.print(v); }
+  void b(const char* k, bool v)          { key(k); Serial.print(v ? "true" : "false"); }
+  void str(const char* k, const char* v) {
+    key(k);
+    if(!v){ Serial.print("null"); return; }
+    Serial.print('"'); Serial.print(v); Serial.print('"');
+  }
+  void end(){ if(top) Serial.println('}'); else Serial.print('}'); }
+};
+
+// The logger's clock right now, or 0 when it has none.
+uint32_t dl_now_epoch(){
+  const char* src = "";
+  return calculated_timestamp_epoch(false, false, millis(), &src);
+}
+
+void dl_at_utc(DlAt& j){
+  uint32_t now = dl_now_epoch();
+  j.key("utc");
+  if(now) Serial.print((unsigned long)now); else Serial.print("null");
+}
+
+// One reading taken during a calibration step, so a client can plot it live.
+void dl_at_sample(const String& gas, int sensor, int i, float v){
+  DlAt j("sample");
+  j.str("q", gas.c_str()); j.i("s", sensor); j.i("i", i); j.num("v", v);
+  j.end();
+}
+
+const char* cal_error_text(int code);
+
+// The outcome of one calibration step for one sensor. ok is true when the
+// values were stored - which includes code 4, where a late differential high
+// point still yields an offset.
+void dl_at_step(const char* kind, const String& gas, int sensor, const char* point,
+                float ref, float meas, int code, bool manual){
+  DlAt j("step");
+  j.str("kind", kind); j.str("q", gas.c_str()); j.i("s", sensor); j.str("point", point);
+  j.num("ref", ref); j.num("meas", meas);
+  j.b("ok", code == 0 || code == 4); j.i("code", code);
+  j.str("err", code ? cal_error_text(code) : "");
+  j.b("manual", manual);
+  dl_at_utc(j);
+  j.end();
 }
 
 // Session state, shown on the Calibration tab. Pushed once a second as part of
@@ -80,23 +215,21 @@ String cal_status_text(void){
   return(String("recording - ") + String((int)pending) + " value(s) not saved yet");
 }
 
-// Explains the numbered results of set_calibration_coeff() / set_differential_coeff()
+// Explains the numbered results of set_calibration_coeff() / set_differential_coeff().
+// Kept short: these end up in a 95-character toast after "co2 s1 span: REJECTED ".
 const char* cal_error_text(int code){
   switch(code){
-    case 1: return "Too long since the zero calibration - redo it";
-    case 2: return "Less than 10s since the zero calibration - is the span gas stable?";
-    case 3: return "Less than 10s since the low calibration - is the concentration stable?";
-    case 4: return ">10min since the low calibration - applied a simple offset only";
-    case 5: return "No low calibration yet - do the low calibration first";
-    default: return "Calibration rejected";
+    case 1: return "over 2 h since the zero - redo the zero";
+    case 2: return "under 10 s since the zero - is the span gas stable?";
+    case 3: return "under 10 s since the low point - is it stable?";
+    case 4: return "over 10 min since the low point - offset only";
+    case 5: return "no low point yet - do the low point first";
+    case 6: return "high and low points too close";
+    case 7: return "no zero for this sensor yet - do the zero first";
+    case 8: return "unknown quantity or sensor";
+    case 9: return "the sensor gave no reading";
+    default: return "rejected";
   }
-}
-
-// Report a non-zero calibration result to whoever is watching. Doing this matters
-// during a session: a rejected step has to be visible before the values are saved.
-void cal_report_result(int code){
-  if(!code){ return; }
-  dl_notify("%s", cal_error_text(code));
 }
 
 // Read a number out of a serial command parameter. Typing something that is not
@@ -1070,18 +1203,80 @@ uint32_t cal_set_cmd(std::vector<std::string> vs) {
     dl_notify("Sensor number, reference value and measured value must all be numbers");
     return H4_CMD_NOT_NUMERIC;
   }
+  // Validated here because nothing downstream does: an unknown type or quantity
+  // used to be accepted, reported as set, and silently dropped at save time.
+  if((abs_cal_type != "zero") && (abs_cal_type != "span")){
+    dl_notify("set takes zero or span, not %s", vs[0].c_str());
+    return H4_CMD_PAYLOAD_FORMAT;
+  }
+  const DlQtyInfo& q = dl_qty(cal_gas);
+  if(!q.modes){
+    dl_notify("Unknown quantity: %s", vs[1].c_str());
+    return H4_CMD_PAYLOAD_FORMAT;
+  }
+  if((abs_cal_type == "span") && !(q.modes & DL_CAL_SPAN)){
+    dl_notify("%s has no span calibration - only zero (an offset)", vs[1].c_str());
+    return H4_CMD_PAYLOAD_FORMAT;
+  }
+  int count = dl_sensor_count(cal_gas);
+  if(sensor_nb < 0 || sensor_nb >= count){
+    dl_notify("%s has %d sensor(s): use 0 to %d", vs[1].c_str(), count, count - 1);
+    return H4_CMD_OUT_OF_BOUNDS;
+  }
   // Only calibrate inside a session (start one with cal_start)
   if(!cal.session_open()){
     dl_notify("No calibration in progress. Run cal_start first");
     return H4_CMD_NOT_NOW;
   }
-  dl_notify("Setting %s coefficients for %s sensor %d", vs[0].c_str(), vs[1].c_str(), sensor_nb);
-  // Forceds acceptance of serial port values no matter the timing
-  cal.force_cal_time_reference(0);
-  int ts = 0;
-  if(abs_cal_type == "span"){ ts = 20; }
-  // Set calibration values
-  cal_report_result(cal.set_calibration_coeff(abs_cal_type, cal_gas, sensor_nb, ref_value, sen_value, ts));
+  // Values copied from a certificate: no timing rules apply, and nothing here
+  // touches the timers a measured zero or low point started.
+  cal.set_calibration_point(abs_cal_type, cal_gas, sensor_nb, ref_value, sen_value);
+  dl_at_step(abs_cal_type.c_str(), cal_gas, sensor_nb, nullptr, ref_value, sen_value, 0, true);
+  cal_session_touch();
+  dl_notify("%s s%d %s set: ref %.4g, measured %.4g", vs[1].c_str(), sensor_nb, vs[0].c_str(),
+            ref_value, sen_value);
+  return H4_CMD_OK;
+}
+
+// Write one stored calibration value exactly as given, by its stored name. For
+// restoring a backup (tools/calibrator): unlike set, it reaches every stored
+// point, the differential ones included, and "nan" clears a value. Needs a
+// session, so a restore is still one flash write and can still be discarded.
+// Answers with one '@put' line, which a program waits for before sending the
+// next - firing sixty of these at once could overrun the serial input buffer.
+// calput/sen_co2_1_diff/412.5
+// calput/ref_co2_1_zero/nan
+uint32_t cal_put_cmd(std::vector<std::string> vs) {
+  if (vs.size() != 2) {
+    dl_notify("calput needs a stored name and a value, e.g. calput/sen_co2_1_zero/2.49");
+    return vs.size() < 2 ? H4_CMD_TOO_FEW_PARAMS : H4_CMD_TOO_MANY_PARAMS;
+  }
+  // Only these characters can form a stored name, and checking them also makes
+  // the name safe to echo inside the JSON reply below.
+  for (char c : vs[0]) {
+    if (!(isalnum((unsigned char)c) || c == '_')) {
+      dl_notify("Not a calibration value name: %s", vs[0].c_str());
+      return H4_CMD_PAYLOAD_FORMAT;
+    }
+  }
+  float val = NAN;
+  if (vs[1] != "nan" && !parse_cmd_float(vs[1], val)) {
+    dl_notify("The value must be a number or nan");
+    return H4_CMD_NOT_NUMERIC;
+  }
+  if (!cal.session_open()) {
+    dl_notify("No calibration in progress. Run cal_start first");
+    return H4_CMD_NOT_NOW;
+  }
+  bool ok = cal.put_value(String(vs[0].c_str()), val);
+  DlAt j("put");
+  j.str("name", vs[0].c_str()); j.b("ok", ok);
+  j.end();
+  if (!ok) {
+    dl_notify("No calibration value called %s on this logger", vs[0].c_str());
+    return H4_CMD_PAYLOAD_FORMAT;
+  }
+  cal_session_touch();
   return H4_CMD_OK;
 }
 
@@ -1093,6 +1288,7 @@ uint32_t cal_set_cmd(std::vector<std::string> vs) {
 // cal/span/co2/1/409.87
 // cal/diff/co2/low
 // cal/diff/co2/high
+// cal/zero/pressure/0/96210     (pressure: a reference barometer reading, in Pa)
 uint32_t cal_cmd(std::vector<std::string> vs) {
     if (vs.size() < 2) {
         dl_notify("Calibration needs at least 2 parameters: type and quantity");
@@ -1117,8 +1313,27 @@ uint32_t cal_cmd(std::vector<std::string> vs) {
         dl_notify("Invalid quantity: %s (must be %s or all)", cal_gas.c_str(), utils.make_text_list(quantities));
         return H4_CMD_PAYLOAD_FORMAT;
     }
+    // What this quantity allows. Pressure is zero (offset) only: nobody can step
+    // the air pressure to a second known value.
+    if (!all_gases) {
+        const DlQtyInfo& q = dl_qty(String(cal_gas.c_str()));
+        if ((cal_type == "span" && !(q.modes & DL_CAL_SPAN)) ||
+            (cal_type == "diff" && !(q.modes & DL_CAL_DIFF))) {
+            dl_notify("%s can only be offset-calibrated: cal/zero/%s/<sensor>/<reference %s>",
+                      cal_gas.c_str(), cal_gas.c_str(), q.zero_ref);
+            return H4_CMD_PAYLOAD_FORMAT;
+        }
+    }
     int cal_sensor = 0;
     float cal_ref_value = 0.0;
+    // Checked now, not ten seconds later inside the measurement: a sensor number
+    // past the end used to be measured as NaN and quietly skipped.
+    auto sensor_ok = [&](int s) -> bool {
+        int count = dl_sensor_count(String(cal_gas.c_str()));
+        if (s >= 0 && s < count) return true;
+        dl_notify("%s has %d sensor(s): use 0 to %d", cal_gas.c_str(), count, count - 1);
+        return false;
+    };
     if (cal_type == "zero") {
         // Requires sensor (3 params), cal_ref_value optional (default 0.0)
         if (vs.size() == 2) {
@@ -1133,10 +1348,11 @@ uint32_t cal_cmd(std::vector<std::string> vs) {
               dl_notify("The reference value must be a number");
               return H4_CMD_NOT_NUMERIC;
             }
-            dl_notify("Zero calibration: %s, sensor %d, reference %.2f", cal_gas.c_str(), cal_sensor, cal_ref_value);
-            // "all" zeroes every quantity in one pass; absolute_calibration then
-            // reads 'sensor' as the number of sensors to probe, not an index.
-            if(all_gases) absolute_calibration(quantities, "zero", numSensors, cal_ref_value);
+            if(!all_gases && !sensor_ok(cal_sensor)) return H4_CMD_OUT_OF_BOUNDS;
+            dl_notify("Zero calibration: %s, sensor %d, reference %.4g - measuring for 10 s",
+                      cal_gas.c_str(), cal_sensor, cal_ref_value);
+            // "all" zeroes every sensor of every quantity in one pass (sensor -1).
+            if(all_gases) absolute_calibration(quantities, "zero", -1, cal_ref_value);
             else          absolute_calibration({cal_gas.c_str()}, "zero", cal_sensor, cal_ref_value);
         } else {
             dl_notify("Too many parameters for zero calibration");
@@ -1152,7 +1368,9 @@ uint32_t cal_cmd(std::vector<std::string> vs) {
               dl_notify("The sensor number and the reference value must be numbers");
               return H4_CMD_NOT_NUMERIC;
             }
-            dl_notify("Span calibration: %s, sensor %d, reference %.2f", cal_gas.c_str(), cal_sensor, cal_ref_value);
+            if(!sensor_ok(cal_sensor)) return H4_CMD_OUT_OF_BOUNDS;
+            dl_notify("Span calibration: %s, sensor %d, reference %.4g - measuring for 10 s",
+                      cal_gas.c_str(), cal_sensor, cal_ref_value);
             absolute_calibration({cal_gas.c_str()}, "span", cal_sensor, cal_ref_value);
         } else {
             dl_notify("Too many parameters for span calibration");
@@ -1177,7 +1395,11 @@ uint32_t cal_cmd(std::vector<std::string> vs) {
               dl_notify("Differential calibration takes low or high, not %s", vs[2].c_str());
               return H4_CMD_PAYLOAD_FORMAT;
             }
-            dl_notify("Differential calibration: %s, %s point", cal_gas.c_str(), vs[2].c_str());
+            if(!all_gases && dl_sensor_count(String(cal_gas.c_str())) < 2){
+              dl_notify("Differential calibration needs two %s sensors", cal_gas.c_str());
+              return H4_CMD_NOT_NOW;
+            }
+            dl_notify("Differential calibration: %s, %s point - measuring for 10 s", cal_gas.c_str(), vs[2].c_str());
             if(all_gases) differential_calibration(quantities, low_high);
             else          differential_calibration({cal_gas.c_str()}, low_high);
         }
@@ -1232,18 +1454,21 @@ float measure_gas(String gas, int sensor){
 
 void save_calibration_coefficients(void){
   // Save calibration data to file
-  String cal_data_str = "";
-  String cal_header = "";
-  String calibration_fn = "calibration.csv";
-  #if USE_GPS
-    if (!isGPSDateValid()) {
-      dl_notify("Error: no GPS fix, calibration log not written");
-      return;
-    }
-    calibration_fn = "calibration_" + gps.get_date() + ".csv";
-    cal_header   = "timestamp_utc,";
-    cal_data_str = gps.get_timestamp() + ",";
-  #endif
+  // Stamped from the logger's clock - GPS, the DS3231 or a manual settime - not
+  // from a GPS fix alone. That used to be required, and a board whose GPS is off
+  // between windows (or indoors) never wrote this log at all, even with its
+  // clock set by hand.
+  uint32_t now = dl_now_epoch();
+  if (!now) {
+    dl_notify("No clock set - calibration saved, but not logged to the SD card");
+    return;
+  }
+  char date[12], stamp[24];
+  format_utc_date(now, date, sizeof(date));
+  format_utc_timestamp(now, stamp, sizeof(stamp));
+  String calibration_fn = String("calibration_") + date + ".csv";
+  String cal_header   = "timestamp_utc,";
+  String cal_data_str = String(stamp) + ",";
   cal_header   += cal.get_all_cal_header(quantities, numSensors);
   cal_data_str += cal.get_all_cal_data(quantities, numSensors);
   #if USE_MICROSD
@@ -1257,6 +1482,30 @@ void save_calibration_coefficients(void){
   return;
 }
 
+// One sensor of one quantity being measured for a calibration step.
+struct DlCalTarget {
+  String gas;
+  int    sensor;
+  float  sum = 0.0f;
+  int    n   = 0;      // readings that were numbers
+};
+
+// Readings per step, and how many of them must be numbers for the average to
+// count. An occasional NaN (a bus hiccup) no longer poisons the whole average;
+// a sensor that mostly fails is reported as such instead of stored.
+static const int DL_CAL_READINGS     = 10;
+static const int DL_CAL_MIN_READINGS = 5;
+
+static float dl_cal_mean(const DlCalTarget& t){
+  return (t.n >= DL_CAL_MIN_READINGS) ? t.sum / (float)t.n : float(NAN);
+}
+
+// sensor >= 0: that one sensor of the single quantity in gas_list.
+// sensor <  0: every sensor of every quantity in gas_list ("cal/zero/all").
+//
+// The result is stored under the sensor that was MEASURED. It used to be stored
+// under the loop counter, which is 0 for a single quantity - so calibrating
+// sensor 1 measured sensor 1 and saved the result as sensor 0.
 void absolute_calibration(const std::vector<String> gas_list, String abs_cal_type, int sensor, float ref_value = 0.0){
   // A span calibration needs one reference value per quantity, so it cannot be
   // run across several at once. Tested on the actual argument rather than on the
@@ -1272,87 +1521,85 @@ void absolute_calibration(const std::vector<String> gas_list, String abs_cal_typ
     dl_notify("Calibration already running - ignoring request");
     return;
   }
+
+  auto targets = std::make_shared<std::vector<DlCalTarget>>();
+  for (const String& gas : gas_list) {
+    if (sensor >= 0) { targets->push_back({gas, sensor}); continue; }
+    for (int s = 0; s < dl_sensor_count(gas); s++) targets->push_back({gas, s});
+  }
+  if (targets->empty()) { dl_notify("No sensor to calibrate"); return; }
   calibration_running = true;
+  auto reading = std::make_shared<int>(0);
 
-  // Debug, show reference value
-  Serial.print("Ref.: "); Serial.println(ref_value);
-
-  // Decide how many sensors we are reading:
-  // - When multiple quantities are passed, 'sensor' parameter holds # sensors to probe
-  // - otherwise treat sensor as a single sensor id (so num_sensors = 1)
-  const size_t num_gases = gas_list.size();
-  int num_sensors = (num_gases > 1) ? sensor+1 : 1;
-  if(num_sensors <= 0) num_sensors = 1; // Safeguard
-
-  // shared accumulators (captured into lambdas by value), multiplying quantities by number of sensors
-  auto cumulative_data = std::make_shared<std::vector<float>>(num_gases * num_sensors, 0.0f);
-  const int n_measurements = 10;
-  
   h4.nTimesRandom(
-        // Measure "n_measurements" times (every ~1.0-1.1s) & average
-        n_measurements, 1000, 1100,
-        // Run at every iteration: measure every gas and accumulate
-        [gas_list, cumulative_data, num_sensors, sensor,abs_cal_type]() {
-            for (size_t gas = 0; gas < gas_list.size(); gas++) { // Cycle through all quantities
-              if (num_sensors > 1) { // sensor is the number of sensors to be measured
-                for (int s = 0; s < num_sensors; s++) { // measure all sensors for this gas
-                  size_t idx = gas * num_sensors + s; // index into flattened vector
-                  (*cumulative_data)[idx] += measure_gas(gas_list[gas], s);
-                }
-              } else { // If only 1 gas was given, num_sensors is 1, the for loop is executed once
-                // "sensor" is the sensor ID and is the one measured here
-                size_t idx = gas * num_sensors + 0; // This always creates index 0
-                (*cumulative_data)[idx] += measure_gas(gas_list[gas], sensor);
-              }
+        // Measure DL_CAL_READINGS times (every ~1.0-1.1s) & average
+        DL_CAL_READINGS, 1000, 1100,
+        [targets, reading]() {
+            (*reading)++;
+            for (DlCalTarget& t : *targets) {
+              float v = measure_gas(t.gas, t.sensor);
+              dl_at_sample(t.gas, t.sensor, *reading, v);
+              if (!isnan(v)) { t.sum += v; t.n++; }
             }
         },
-        // Run when timer finishes: compute averages & store/set differential for each gas
-        [gas_list, cumulative_data, sensor, num_sensors, n_measurements, abs_cal_type, ref_value]() {
+        // Run when timer finishes: average and store each target
+        [targets, abs_cal_type, ref_value]() {
             const unsigned long ts = calibration_time_s(); // single timestamp
-            for (size_t gas = 0; gas < gas_list.size(); gas++) {
-              for (int s = 0; s < num_sensors; s++) {
-                float ref_val = 0;
-                if((gas_list[gas] == "h2o") && (abs_cal_type == "span")){
-                  // A span calibration uses a dew-point generator, so the reference
-                  // is a dewpoint in °C: convert it to a mole fraction using this
-                  // sensor's pressure. Guard the BME access: a co-located BME may
-                  // not exist on channel s.
-                  // A zero calibration uses dry gas instead, so its reference is
-                  // already a mole fraction (0 for dry air) and needs no conversion.
-                  float airp = 101325.0f;
-                #if USE_BME280
-                  if(s < (int)BME_COUNT) airp = bme_sensors[s]->airP();
-                #endif
-                  ref_val = env.dewpoint_to_mole_frac(ref_value, airp); // Dewpoint in °C
-                } else {
-                  ref_val = ref_value;
-                }
-                size_t idx = gas * num_sensors + s; // index into flattened vector
-                float sensor_measured = (*cumulative_data)[idx] / static_cast<float>(n_measurements);
-                // Skip sensors that don't exist (measure_gas returns NaN for an
-                // out-of-range index) so we don't write phantom calibration entries.
-                if(isnan(sensor_measured)) continue;
-                // set differential for each gas
-                cal_report_result(cal.set_calibration_coeff(abs_cal_type, gas_list[gas], s, ref_val, sensor_measured, ts));
-
-
-                dl_notify("%s sensor %d: measured %.2f, reference %.2f%s",
-                          gas_list[gas].c_str(), s, sensor_measured, ref_val,
-                          (gas_list[gas] == "h2o") ? " mmol/mol" : "");
+            int accepted = 0, rejected = 0;
+            int last_code = 0;
+            float last_ref = NAN, last_meas = NAN;
+            for (const DlCalTarget& t : *targets) {
+              float ref_val = ref_value;
+              if((t.gas == "h2o") && (abs_cal_type == "span")){
+                // A span calibration uses a dew-point generator, so the reference
+                // is a dewpoint in °C: convert it to a mole fraction using THIS
+                // sensor's pressure (it used to take sensor 0's, whichever sensor
+                // was being calibrated). A zero calibration uses dry gas instead,
+                // so its reference is already a mole fraction and needs no
+                // conversion.
+                float airp = 101325.0f;
+              #if USE_BME280
+                if(t.sensor < (int)BME_COUNT) airp = bme_sensors[t.sensor]->airP();
+              #endif
+                ref_val = env.dewpoint_to_mole_frac(ref_value, airp);
+              }
+              float meas = dl_cal_mean(t);
+              int code = isnan(meas) ? 9
+                       : cal.set_calibration_coeff(abs_cal_type, t.gas, t.sensor, ref_val, meas, ts);
+              dl_at_step(abs_cal_type.c_str(), t.gas, t.sensor, nullptr, ref_val, meas, code, false);
+              // Per-sensor detail on the console only; the toast gets one line below.
+              Serial.printf("%s s%d %s: %s, measured %.4f, reference %.4f %s\n",
+                            t.gas.c_str(), t.sensor, abs_cal_type.c_str(),
+                            code ? cal_error_text(code) : "accepted", meas, ref_val,
+                            dl_qty(t.gas).unit);
+              if (code) rejected++; else accepted++;
+              last_code = code; last_ref = ref_val; last_meas = meas;
             }
-            // reset accumulators (may be optional since shared_ptr is freed after lambda ends)
-            std::fill(cumulative_data->begin(), cumulative_data->end(), 0.0f);
 
             // Values are only written to flash when the session is closed
             calibration_running = false;
             cal_session_touch();
-          }
+
+            // LAST, so it is what stays in the single toast slot: the browser only
+            // ever sees the newest message, and the per-sensor result or the
+            // reason for a rejection used to be overwritten before it got there.
+            const DlCalTarget& t = targets->front();
+            if (targets->size() == 1) {
+              if (last_code) dl_notify("%s s%d %s: REJECTED (%s)", t.gas.c_str(), t.sensor,
+                                       abs_cal_type.c_str(), cal_error_text(last_code));
+              else           dl_notify("%s s%d %s: ACCEPTED meas %.4g ref %.4g", t.gas.c_str(), t.sensor,
+                                       abs_cal_type.c_str(), last_meas, last_ref);
+            } else {
+              dl_notify("%s, all sensors: %d accepted, %d rejected", abs_cal_type.c_str(), accepted, rejected);
+            }
         },
         0, false
     );
 }
 
-// Differential calibration
+// Differential calibration: both sensors of each quantity measured together,
+// sensor 0 being the reference. Quantities that cannot do it - pressure, or
+// anything with fewer than two sensors - are left out of "all".
 void differential_calibration(const std::vector<String> gas_list, String dif_cal_type){
   // Only calibrate inside a session, so it is clear when values get saved
   if (!cal_require_session()) { return; }
@@ -1360,41 +1607,66 @@ void differential_calibration(const std::vector<String> gas_list, String dif_cal
     dl_notify("Calibration already running - ignoring request");
     return;
   }
-  calibration_running = true;
 
-  // shared accumulators (captured into lambdas by value)
-  auto cumulative_s1 = std::make_shared<std::vector<float>>(gas_list.size(), 0.0f);
-  auto cumulative_s2 = std::make_shared<std::vector<float>>(gas_list.size(), 0.0f);
-  const int n_measurements = 10;
+  // Two targets per quantity, sensor 0 then sensor 1, side by side.
+  auto targets = std::make_shared<std::vector<DlCalTarget>>();
+  for (const String& gas : gas_list) {
+    if (!(dl_qty(gas).modes & DL_CAL_DIFF) || dl_sensor_count(gas) < 2) continue;
+    targets->push_back({gas, 0});
+    targets->push_back({gas, 1});
+  }
+  if (targets->empty()) { dl_notify("No quantity with two sensors to compare"); return; }
+  calibration_running = true;
+  auto reading = std::make_shared<int>(0);
+  const char* point = (dif_cal_type == "ref") ? "low" : "high";
 
     h4.nTimesRandom(
-        // Measure "n_measurements" times (every ~1.0-1.1s) & average
-        n_measurements, 1000, 1100,
-        // Run at every iteration: measure every gas and accumulate
-        [gas_list, cumulative_s1, cumulative_s2]() {
-            for (size_t i = 0; i < gas_list.size(); ++i) {
-                (*cumulative_s1)[i] += measure_gas(gas_list[i], 0);
-                (*cumulative_s2)[i] += measure_gas(gas_list[i], 1);
+        DL_CAL_READINGS, 1000, 1100,
+        [targets, reading]() {
+            (*reading)++;
+            for (DlCalTarget& t : *targets) {
+              float v = measure_gas(t.gas, t.sensor);
+              dl_at_sample(t.gas, t.sensor, *reading, v);
+              if (!isnan(v)) { t.sum += v; t.n++; }
             }
         },
-        // Run when timer finishes: compute averages & store/set differential for each gas
-        [gas_list, cumulative_s1, cumulative_s2, n_measurements, dif_cal_type]() {
+        [targets, dif_cal_type, point]() {
             const unsigned long ts = calibration_time_s(); // single timestamp
-            for (size_t i = 0; i < gas_list.size(); ++i) {
-                float avg0 = (*cumulative_s1)[i] / n_measurements;
-                float avg1 = (*cumulative_s2)[i] / n_measurements;
-                // set differential for each gas
-                cal_report_result(cal.set_differential_coeff(dif_cal_type, gas_list[i], avg0, avg1, ts));
-
-                dl_notify("%s: sensor 0 avg %.2f, sensor 1 avg %.2f", gas_list[i].c_str(), avg0, avg1);
+            int accepted = 0, rejected = 0;
+            int last_code = 0;
+            float last0 = NAN, last1 = NAN;
+            for (size_t i = 0; i + 1 < targets->size(); i += 2) {
+                const DlCalTarget& t0 = (*targets)[i];
+                const DlCalTarget& t1 = (*targets)[i + 1];
+                float avg0 = dl_cal_mean(t0);
+                float avg1 = dl_cal_mean(t1);
+                int code = (isnan(avg0) || isnan(avg1)) ? 9
+                         : cal.set_differential_coeff(dif_cal_type, t0.gas, avg0, avg1, ts,
+                                                      dl_qty(t0.gas).diff_min);
+                dl_at_step("diff", t0.gas, 0, point, NAN, avg0, code, false);
+                dl_at_step("diff", t0.gas, 1, point, NAN, avg1, code, false);
+                Serial.printf("%s diff %s: %s, sensor 0 avg %.4f, sensor 1 avg %.4f %s\n",
+                              t0.gas.c_str(), point, code ? cal_error_text(code) : "accepted",
+                              avg0, avg1, dl_qty(t0.gas).unit);
+                if (code == 0 || code == 4) accepted++; else rejected++;
+                last_code = code; last0 = avg0; last1 = avg1;
             }
-
-            // reset accumulators (optional since shared_ptr is freed after lambda ends)
-            for (size_t i = 0; i < gas_list.size(); ++i) { (*cumulative_s1)[i] = 0.0f; (*cumulative_s2)[i] = 0.0f; }
 
             // Values are only written to flash when the session is closed
             calibration_running = false;
             cal_session_touch();
+
+            // LAST, so it survives in the toast slot - see absolute_calibration().
+            if (targets->size() == 2) {
+              const String& gas = targets->front().gas;
+              if (last_code && last_code != 4)
+                dl_notify("%s diff %s: REJECTED (%s)", gas.c_str(), point, cal_error_text(last_code));
+              else
+                dl_notify("%s diff %s: ACCEPTED s0 %.4g s1 %.4g%s", gas.c_str(), point, last0, last1,
+                          last_code == 4 ? " (offset only)" : "");
+            } else {
+              dl_notify("diff %s, all quantities: %d accepted, %d rejected", point, accepted, rejected);
+            }
         },
         0, false
     );

@@ -88,8 +88,10 @@ static float dl_cal_raw  = NAN;
 static float dl_cal_val  = NAN;
 static int   dl_cal_flag = -1;
 
+// Keeps reading while a calibration step is measuring. It used to blank out to
+// NaN then - exactly the ten seconds anyone watching most wants to see.
 void dl_cal_live_update(){
-  if(!dl_cal_live() || calibration_running){
+  if(!dl_cal_live()){
     dl_cal_raw = dl_cal_val = NAN;
     dl_cal_flag = -1;
     return;
@@ -851,10 +853,17 @@ size_t dl_status_json(){
     cal_status_text().c_str(), calibration_running ? "true" : "false",
     currentGas.c_str(), currentSensor, currentDiffGas.c_str());
   // Latched by dl_cal_live_update() on a timer - no I2C on this path.
-  if(dl_cal_live() && !calibration_running){
+  if(dl_cal_live()){
     p += snprintf(b + p, N - p, ",\"raw\":%s,\"cal\":%s,\"flag\":%d",
       dl_json_num(dl_cal_raw, n1, sizeof(n1), 3),
       dl_json_num(dl_cal_val, n2, sizeof(n2), 3), dl_cal_flag);
+  }
+  // Units of the selected quantity: the reading, the zero reference and the span
+  // reference. An empty span unit means the quantity has no span (pressure).
+  {
+    const DlQtyInfo& qi = dl_qty(currentGas);
+    p += snprintf(b + p, N - p, ",\"u\":\"%s\",\"zu\":\"%s\",\"su\":\"%s\"",
+      qi.unit, qi.zero_ref, qi.span_ref);
   }
   p += snprintf(b + p, N - p, "}");
 
@@ -972,6 +981,115 @@ static void dl_send_cal_json(H4AW_HTTPHandler* h){
   }
   dl_send_json(h, b, (size_t)p);
   dl_close_soon(h);
+}
+
+// ---------------------------------------------------------------------------
+//  Calibration over USB: calinfo, caljson, calstat
+//
+//  The serial counterparts of /api/status and /api/cal for tools/calibrator,
+//  each answering with one '@' line (see DlAt in dl_webui.h). Written straight
+//  to Serial rather than into dl_api_buf, so they cost no RAM and cannot collide
+//  with a request being served. Unlike /api/cal, caljson carries every stored
+//  point at full precision: a serial cable has no heap budget to protect.
+// ---------------------------------------------------------------------------
+
+// calinfo - who this logger is and what its clock says.
+uint32_t calinfo_cmd(std::vector<std::string> vs) {
+  (void)vs;
+  DlAt j("info");
+  j.str("dev", dl_json_escape(h4p[deviceTag()]).c_str());
+  j.str("ver", WS_VERSION);
+#if DL_BOARD_COSIME
+  j.str("board", "cosime");
+#elif defined(ARDUINO_ARCH_ESP8266)
+  j.str("board", "esp8266");
+#else
+  j.str("board", "esp32");
+#endif
+  j.str("mac", WiFi.macAddress().c_str());
+  dl_at_utc(j);
+  j.str("clock", boot_time_source_buf);
+  j.end();
+  return H4_CMD_OK;
+}
+
+// caljson - every quantity, its units and allowed steps, and per sensor the
+// coefficients in use plus every stored point.
+uint32_t caljson_cmd(std::vector<std::string> vs) {
+  (void)vs;
+  DlAt j("cal");
+  j.b("open", cal.session_open());
+  j.i("pending", (long)cal.pending_count());
+  dl_at_utc(j);
+  j.key("q"); Serial.print('[');
+  for(size_t i = 0; i < quantities.size(); i++){
+    const String& gas = quantities[i];
+    const DlQtyInfo& qi = dl_qty(gas);
+    if(i) Serial.print(',');
+    DlAt q;
+    q.str("name", gas.c_str());
+    q.str("unit", qi.unit); q.str("zu", qi.zero_ref); q.str("su", qi.span_ref);
+    q.key("modes");
+    Serial.print('[');
+    bool any = false;
+    if(qi.modes & DL_CAL_ZERO){ Serial.print("\"zero\""); any = true; }
+    if(qi.modes & DL_CAL_SPAN){ Serial.print(any ? ",\"span\"" : "\"span\""); any = true; }
+    if(qi.modes & DL_CAL_DIFF){ Serial.print(any ? ",\"diff\"" : "\"diff\""); }
+    Serial.print(']');
+    int n = dl_sensor_count(gas);
+    q.i("n", n);
+    q.key("s"); Serial.print('[');
+    for(int s = 0; s < n; s++){
+      if(s) Serial.print(',');
+      Cal::CalibrationCoeffs c = cal.get_calibration_coefficients(gas, s);
+      DlAt e;
+      e.num("gain", c.gain); e.num("offset", c.offset); e.i("flag", c.flag);
+      for(const char* d : {"ref", "sen"}){
+        for(const char* t : {"zero", "span", "diff"}){
+          char k[12];
+          snprintf(k, sizeof(k), "%s_%s", d, t);
+          e.num(k, cal.read_var(String(d) + "_" + gas + "_" + String(s) + "_" + t));
+        }
+      }
+      e.end();
+    }
+    Serial.print(']');
+    q.end();
+  }
+  Serial.print(']');
+  j.end();
+  return H4_CMD_OK;
+}
+
+// calstat - session state plus a fresh reading of every sensor of the selected
+// quantity (cal_select), raw and calibrated. Measured here, on request: this is
+// for a cable, not for a web request handler that must never block on I2C.
+uint32_t calstat_cmd(std::vector<std::string> vs) {
+  (void)vs;
+  DlAt j("live");
+  j.b("open", cal.session_open());
+  j.i("pending", (long)cal.pending_count());
+  j.b("running", calibration_running);
+  const DlQtyInfo& qi = dl_qty(currentGas);
+  bool selected = qi.modes && dl_cal_live();
+  j.str("q", selected ? currentGas.c_str() : nullptr);
+  j.str("unit", qi.unit);
+  dl_at_utc(j);
+  j.key("v"); Serial.print('[');
+  if(selected){
+    int n = dl_sensor_count(currentGas);
+    for(int s = 0; s < n; s++){
+      if(s) Serial.print(',');
+      float raw = measure_gas(currentGas, s);
+      Cal::CalibrationResult cr = cal.calibrate_linear(currentGas, s, raw);
+      DlAt e;
+      e.i("s", s); e.num("raw", raw); e.num("cal", cr.calibratedValue); e.i("flag", cr.flag);
+      e.end();
+    }
+  }
+  Serial.print(']');
+  j.end();
+  return H4_CMD_OK;
 }
 
 // ---------------------------------------------------------------------------

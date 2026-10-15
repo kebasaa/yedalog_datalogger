@@ -152,6 +152,11 @@ void h4setup(){
   h4p.addCmd("cal_discard", 0, 0, cal_discard_cmd);
   h4p.addCmd("cal_reset", 0, 0, cal_reset_cmd);
   h4p.addCmd("cal_select", 0, 0, cal_select_cmd);
+  // Machine-readable ('@' line) counterparts for tools/calibrator
+  h4p.addCmd("calinfo", 0, 0, calinfo_cmd);
+  h4p.addCmd("caljson", 0, 0, caljson_cmd);
+  h4p.addCmd("calstat", 0, 0, calstat_cmd);
+  h4p.addCmd("calput", 0, 0, cal_put_cmd);
   // Start the clock by hand so the logger can record before it has a GPS fix.
   h4p.addCmd("settime", 0, 0, settime_cmd);
 #if DL_BOARD_COSIME

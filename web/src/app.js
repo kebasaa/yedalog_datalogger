@@ -9,7 +9,11 @@ var state = { status: null, quantities: [], poll: 0, msgseq: undefined, clockBas
 
 /* ------------------------------------------------------------------ util -- */
 
+/* state.last lets showServerMessage() skip the copy of a message that a button's
+   own reply already showed: dl_notify() sends every line both ways, so each
+   press used to toast twice. */
 function toast(msg) {
+  state.last = msg;
   var box = $('toasts');
   var el = document.createElement('div');
   el.className = 'toast';
@@ -242,9 +246,8 @@ function renderStatus(s) {
     // button that does not work. The click handler is delegated from the banner
     // in initBanner(), so it survives whatever happens to the child nodes.
     var html = 'Waiting for a valid time (' + s.boot.src + '). '
-      + 'Nothing is being recorded until the GPS gets a fix. '
-      + 'You can start logging now using this device’s clock — GPS will '
-      + 'take over and correct it once it has a fix. '
+      + 'Nothing is recorded until then. Set the clock from this device to '
+      + 'start now; a GPS fix will correct it later. '
       + '<button id="set-clock" type="button">Set clock</button>';
     if (banner.innerHTML !== html) banner.innerHTML = html;
     banner.hidden = false;
@@ -394,14 +397,31 @@ function renderCal(s) {
   ['cal-do-zero', 'cal-do-span', 'cal-do-low', 'cal-do-high', 'cal-reset'].forEach(function (id) {
     $(id).disabled = busy;
   });
+  // No span unit means no span for this quantity (pressure is offset-only).
+  $('cal-do-span').disabled = busy || !c.su;
+  $('cal-zu').textContent = c.zu;
+  $('cal-su').textContent = c.su;
+  // A step just finished: show what it stored.
+  if (state.busy && !busy) loadCal();
+  state.busy = busy;
+
+  // Follow the device's selection, so a session driven from the serial port or
+  // another phone shows the same thing here. The page's own default used to be
+  // displayed but never sent, leaving the reading blank until a select changed.
+  if (c.sensor < 0) {
+    if (state.quantities.length && !state.sel) { state.sel = 1; select(); }
+  } else ['gas', 'sensor', 'dgas'].forEach(function (k) {
+    var e = $('cal-' + k);
+    if (e !== document.activeElement && e.options.length) e.value = c[k];
+  });
 
   if (c.raw !== undefined) {
-    $('cal-raw').textContent = fmt(c.raw, 3);
-    $('cal-cal').textContent = fmt(c.cal, 3);
+    $('cal-raw').textContent = fmt(c.raw, 3, c.u);
+    $('cal-cal').textContent = fmt(c.cal, 3, c.u);
     push('raw', c.raw);
     $('cal-spark').innerHTML = spark('raw');
   } else {
-    $('cal-raw').textContent = busy ? 'measuring…' : '—';
+    $('cal-raw').textContent = '—';
     $('cal-cal').textContent = '—';
   }
 }
@@ -414,7 +434,8 @@ function fillQuantities(list) {
     var sel = $(pair[0]);
     if (sel.options.length) return;
     var html = pair[1] ? '<option value="all">All</option>' : '';
-    html += list.map(function (q) {
+    // Pressure cannot be stepped, so it has no differential calibration.
+    html += list.filter(function (q) { return !pair[1] || q != 'pressure'; }).map(function (q) {
       return '<option value="' + q + '">' + q + '</option>';
     }).join('');
     sel.innerHTML = html;
@@ -593,8 +614,7 @@ function pollScan() {
       $('wifi-rescan').disabled = false;
       $('wifi-hint').textContent = j.nets.length
         ? 'Pick a network, enter its password, then press Connect.'
-        : 'Nothing found on channels 1, 6 or 11. If your network uses another '
-          + 'channel it will not be listed — type its name below instead.';
+        : 'Nothing found on channels 1, 6 or 11 - type the name below instead.';
     })
     .catch(function () {
       // Keep trying: a pass can briefly stall a request even though the sweep is
@@ -653,7 +673,7 @@ function initWifi() {
         toast(j.msg);
         if (j.ok) {
           $('wifi-hint').textContent = 'Rebooting and joining "' + ssid + '". '
-            + 'This page will stop responding; reconnect to that network to reach the logger again.';
+            + 'Reconnect to that network to reach the logger again.';
         }
       })
       .catch(function () { toast('Could not send the credentials'); });
@@ -693,7 +713,7 @@ function showServerMessage(s) {
   if (s.msgseq === undefined) return;
   // On the first poll, adopt whatever the device last said without showing it -
   // otherwise every page load replays an old message as though it just happened.
-  if (state.msgseq !== undefined && s.msgseq !== state.msgseq && s.msg) toast(s.msg);
+  if (state.msgseq !== undefined && s.msgseq !== state.msgseq && s.msg && s.msg !== state.last) toast(s.msg);
   state.msgseq = s.msgseq;
 }
 

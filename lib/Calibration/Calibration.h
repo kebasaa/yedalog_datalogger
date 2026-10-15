@@ -13,6 +13,13 @@
 
 #include "config.h"
 
+// Trace every coefficient lookup to Serial. Off by default: lookups happen on
+// every sample, every 2 s for the live readout and for every /api/cal request,
+// and one line each buried the console and broke anything parsing it.
+#ifndef CAL_VERBOSE
+#define CAL_VERBOSE 0
+#endif
+
 class Cal {
   public:
     // main Class
@@ -62,14 +69,27 @@ class Cal {
     void  update_var(String var_type, float val);
     void  erase_var(const std::string& name);
     float read_var(String var_type);
-    int   set_calibration_coeff(String calType, String currentGas, int currentSensor, float zero_ref, float zero_measured, unsigned long secs_since_midnight);
+    // now_s is a MONOTONIC seconds count (seconds since power-on). Only
+    // differences between two calls are used, and they are checked per quantity
+    // and sensor: a zero on co2 sensor 1 says nothing about a span on sensor 0.
+    int   set_calibration_coeff(String calType, String currentGas, int currentSensor, float zero_ref, float zero_measured, unsigned long now_s);
+    // Store a reference/measured pair as given, with no timing checks. For values
+    // copied from a certificate (the "set" command), not measured here.
+    void  set_calibration_point(String calType, String currentGas, int currentSensor, float ref, float measured);
+    // Write one stored value by its name (e.g. sen_co2_1_diff), exactly as given;
+    // NaN clears it. For restoring a backup. False when this build has no slot
+    // by that name.
+    bool  put_value(String name, float val);
     CalibrationCoeffs get_calibration_coefficients(String currentGas, int currentSensor);
     int   fix_calibration_coefficients(String currentGas, int currentSensor);
     void  fix_all_calibrations(std::vector<String> quantities, int numSensors);
     CalibrationResult calibrate_linear(String currentGas, int currentSensor, float currentMeasurement);
     float read_calibration_var(String dataType, String calType, String currentGas, int currentSensor);
 
-    int   set_differential_coeff(String dataType, String currentGas, float sen1, float sen2, unsigned long secs_since_midnight);
+    // min_separation: how far apart (in the quantity's own unit) the high point
+    // must be from the low point. A fixed 100 used to apply to everything, which
+    // no temperature or humidity step could ever pass.
+    int   set_differential_coeff(String dataType, String currentGas, float sen1, float sen2, unsigned long now_s, float min_separation);
     int   update_cal_from_diff(String currentGas);
 
     String get_all_cal_header(std::vector<String> quantities, int numSensors);
@@ -78,13 +98,8 @@ class Cal {
     std::vector<String> calTypes = {"zero", "span", "diff"};
 
     // "No calibration recorded" marker for the timestamps below. Distinct from
-    // 0, which is a valid time (midnight).
+    // 0, which is a valid time (power-on).
     static const unsigned long NO_CAL_TIME = (unsigned long)-1;
-
-    // Give the "how long since the last calibration" checks a starting point.
-    // Used by the serial "set" command, which enters values by hand and is meant
-    // to be accepted whatever the timing.
-    void force_cal_time_reference(unsigned long secs_since_midnight);
 
   private:
     // ---- Value storage ----------------------------------------------------
@@ -125,8 +140,14 @@ class Cal {
     std::map<std::string, float> _pending;
     bool _session = false;
 
-    unsigned long zero_cal_time_s = NO_CAL_TIME;
-    unsigned long diff_low_cal_time_s = NO_CAL_TIME;
+    // When each step last happened, in monotonic seconds. Per quantity and
+    // sensor for zero, per quantity for the differential low point (which
+    // measures both sensors at once). RAM only: the checks are about whether the
+    // reference gas was stable a moment ago, not about anything worth keeping
+    // across a reboot.
+    unsigned long _zero_time[MAX_QUANTITIES][MAX_SENSORS];
+    unsigned long _diff_low_time[MAX_QUANTITIES];
+    int   _qidx(const String& gas) const;   // index into _quantities, or -1
 };
 
 //#endif

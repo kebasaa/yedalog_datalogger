@@ -21,7 +21,7 @@ network. The dashboard has four tabs:
 
 - **Status** — whether the logger is actually recording, GPS fix and time
   quality, battery, free heap, MicroSD space and write errors, per-bus I2C
-  health and the supervisor counters. Updates once a second.
+  health and the supervisor counters. Updates every 10 seconds.
 - **Calibration** — sessions, live raw versus calibrated readings, zero/span
   and differential calibration, and the stored coefficients.
 - **WiFi** — scan for networks and join one.
@@ -31,7 +31,10 @@ network. The dashboard has four tabs:
 It is a small single-page app served from the logger's own flash: no internet
 connection is needed and nothing is loaded from a CDN. It scales from a phone
 in the field to a desktop browser, and follows your system's light or dark
-theme (with a toggle to override).
+theme.
+
+For a full calibration with a live plot and a record kept on the PC, use the
+calibrator app in [`tools/calibrator/`](tools/calibrator/README.md) over USB.
 
 > The web interface lives in `web/src/`. A pre-build script minifies and gzips
 > it into `data/h4/`, so after changing it you must upload the filesystem as
@@ -91,6 +94,8 @@ including the built-in H4 ones described at the end of this section.
 | `show_cal` | none | no | Prints all stored calibration values |
 | `cal_reset` | none | no | Clears every stored coefficient (opens and closes its own session) |
 | `cal_select` | 2–3 | no | Chooses which quantity and sensor the dashboard's live reading follows |
+| `calinfo`, `caljson`, `calstat` | none | no | Machine-readable replies for programs (see [below](#machine-readable-replies)) |
+| `calput` | 2 | yes | Writes one stored calibration point by name, for restoring a backup |
 
 ### Calibration sessions
 
@@ -101,9 +106,9 @@ session and writes them once:
 1. `cal_start` — begins recording. Values change in memory only.
 2. Any number of `cal` and `set` commands.
 3. `cal_stop` — writes everything to flash in a single operation and appends one
-   row to `calibration_<date>.csv` on the SD card. The row needs a valid GPS
-   date; without a fix the values are still saved to flash, but the log line is
-   skipped and `Error: No GPS fix` is printed.
+   row to `calibration_<date>.csv` on the SD card, stamped from the logger's
+   clock (GPS, DS3231 or `settime`). With no clock set at all the values are
+   still saved to flash, but the log line is skipped and the logger says so.
 
 `cal_discard` ends the session and throws the collected values away, leaving
 what was previously stored untouched. `cal` and `set` refuse to run outside a
@@ -128,10 +133,16 @@ enabled in `src/main.cpp`:
 | Name | Enabled by | Sensor measures | Reference for `cal/zero` | Reference for `cal/span` | Reference for `set` |
 | --- | --- | --- | --- | --- | --- |
 | `temperature` | `BME280_BUSES` | °C | °C | °C | °C |
-| `pressure` | `BME280_BUSES` | Pa | Pa | Pa | Pa |
+| `pressure` | `BME280_BUSES` | Pa | Pa (barometer) | — | Pa |
 | `h2o` | `BME280_BUSES` | mmol/mol | mmol/mol | **dew point in °C** | mmol/mol |
 | `co2` | `SCD30_BUSES` | ppm | ppm | ppm | ppm |
-| `o2` | `SEN0465_BUSES` | % vol | % vol | % vol | % vol |
+| `o2` | `SEN0465_BUSES` | mmol/mol (% vol × 10) | mmol/mol | mmol/mol | mmol/mol |
+
+**Pressure is offset-only.** The air pressure cannot be stepped to a second known
+value, so there is no span or differential calibration for it:
+`cal/zero/pressure/<sensor>/<reference barometer reading in Pa>` sets an offset
+(flag 4). `cal/span/pressure` and `cal/diff/pressure` are refused, and
+`cal/diff/all` leaves pressure out.
 
 Water vapour is the one quantity whose reference is not always in the unit the
 sensor reports, because the two calibration points are produced differently. A
@@ -142,12 +153,14 @@ mmol/mol — `cal/zero/h2o/0` with no reference therefore calibrates against dry
 air (0 mmol/mol), which is what flushing the sensor with a desiccant or zero air
 gives you. `set` never converts anything, so it always expects mmol/mol.
 
-The same split applies to the dashboard: for water vapour the "Zero gas" box is
-in mmol/mol and the "Span gas" box is a dew point in °C.
+The same split applies to the dashboard, which shows each reference's unit next
+to its box: for water vapour the "Zero reference" is in mmol/mol and the "Span
+reference" is a dew point in °C.
 
 Sensor numbers are **0-based**: with `BME280_BUSES 0, 1` the two sensors are
-`0` and `1`. For `cal/zero` and `cal/span`, a sensor number that does not exist
-is skipped rather than stored.
+`0` and `1`. Each quantity has as many sensors as its own type (one SCD30 next to
+two BME280s is one co2 sensor); a sensor number past the end is refused with the
+valid range.
 
 ### `cal` — measure and calibrate
 
@@ -179,12 +192,20 @@ cal/diff/co2/high           measure both CO2 sensors at the high concentration
 
 Timing rules the firmware enforces:
 
-- A `span` calibration must follow its `zero` by at least 10 seconds and no more
-  than 2 hours, otherwise it is rejected and the reason is printed. Temperature
-  is exempt from the 2-hour limit.
+- A `span` calibration must follow the `zero` **of the same sensor** by at least
+  10 seconds and no more than 2 hours, otherwise it is rejected and the reason is
+  printed. Temperature is exempt from the 2-hour limit. The times are counted
+  from power-on, so this works without a GPS fix; a reboot forgets them, and the
+  zero has to be redone.
 - `cal/diff/<quantity>/high` must follow the matching `low` by 10 to 600
   seconds. After 600 seconds only a simple offset is applied instead of a full
   linear correction, and the firmware says so.
+- The differential high point must also differ from the low point by a minimum
+  amount, or it is rejected as too close: 100 ppm for co2, 10 mmol/mol for o2,
+  2 mmol/mol for h2o, 5 °C for temperature.
+- Each step ends with one summary line, for example
+  `co2 s1 zero: ACCEPTED meas 401.2 ref 400` or
+  `co2 s1 span: REJECTED (under 10 s since the zero - is the span gas stable?)`.
 - `cal/diff` measures sensors 0 and 1 together and so needs two sensors of that
   type. It takes no sensor number.
 - Only one calibration runs at a time; a second one while the first is still
@@ -206,7 +227,9 @@ set/span/co2/1/376.87/402.87    sensor 1 read 402.87 ppm when the true value was
 ```
 
 Unlike `cal`, `set` ignores the timing rules above, so a `span` can be entered
-without a preceding `zero`.
+without a preceding `zero`, and it does not disturb the timers of a measured
+zero or low point. The type, quantity and sensor number are checked, and
+`set/span/pressure` is refused.
 
 ### `show_cal`
 
@@ -259,6 +282,31 @@ Until a selection is made the logger does not read a sensor for the dashboard
 at all, which keeps the web interface off the I2C bus unless someone is
 actually watching a value.
 
+### Machine-readable replies
+
+For programs driving a calibration over USB, such as
+[`tools/calibrator`](tools/calibrator/README.md). Each command answers with one
+line `@<type> <JSON>`, so a program can pick it out of everything else the
+console prints. Missing values are `null`.
+
+| Command | Reply |
+| --- | --- |
+| `calinfo` | `@info {"dev","ver","board","mac","utc","clock"}`: identity, the logger's clock as a UTC epoch (`null` if none) and where that time came from |
+| `caljson` | `@cal {"open","pending","utc","q":[{"name","unit","zu","su","modes","n","s":[{"gain","offset","flag","ref_zero","sen_zero","ref_span","sen_span","ref_diff","sen_diff"}]}]}`: every quantity, its units (reading, zero and span reference), the steps it allows, its sensor count and per sensor the coefficients and every stored point at full precision |
+| `calstat` | `@live {"open","pending","running","q","unit","utc","v":[{"s","raw","cal","flag"}]}`: session state and a fresh reading of every sensor of the selected quantity (`cal_select`) |
+
+`calput/<stored name>/<value>` writes one stored point exactly as given, for
+example `calput/sen_co2_1_diff/412.5`; `nan` as the value clears it. It reaches
+every point `show_cal` lists, the differential ones included, needs a session,
+and answers `@put {"name","ok"}`. The calibrator app uses it to restore a backup
+after the filesystem has been flashed, which erases the stored calibration.
+
+While a `cal` step measures, it prints `@sample {"q","s","i","v"}` for each of the
+ten readings. At the end it prints one `@step {"kind","q","s","point","ref","meas","ok","code","err","manual","utc"}`
+per sensor; `set` prints one too, with `"manual":true`. A step's `ref` is in
+the quantity's own unit, so an h2o span reference appears already converted
+from the dew point.
+
 ### Worked examples
 
 A full zero and span calibration of one CO<sub>2</sub> sensor, saved in a single
@@ -307,9 +355,11 @@ was wrong:
 | `Numeric value expected` | A sensor number or reference value was not a number |
 | `Incorrect Payload Format` | An unknown quantity, calibration type, or something other than `low`/`high` |
 | `Can't do now` | No session open, or a session is already open |
+| `Value out of range` | A sensor number past the end, or a year `settime` refuses |
 
-Calibrations rejected by the timing rules are reported as plain text, for
-example `<10s since zero calibration. Are you sure the span gas is stable?`.
+Calibrations rejected by the timing rules are reported in the step's summary
+line, for example
+`co2 s1 span: REJECTED (under 10 s since the zero - is the span gas stable?)`.
 
 ### Built-in commands
 

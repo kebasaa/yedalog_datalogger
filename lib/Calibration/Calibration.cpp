@@ -13,8 +13,37 @@
 #include <cmath>
 #include "Utils.h"
 
+// Per-lookup trace, compiled out unless CAL_VERBOSE (see Calibration.h).
+#if CAL_VERBOSE
+#define CAL_TRACE(g, s, msg) do { Serial.print(g); Serial.print(" sensor "); \
+                                  Serial.print(s); Serial.print(": "); Serial.println(msg); } while (0)
+#else
+#define CAL_TRACE(g, s, msg) do {} while (0)
+#endif
+
+// About seven significant digits, via %.*f rather than %g: %f is what the rest
+// of this firmware already relies on, on both cores. "nan" for NaN.
+static const char* cal_fmt(float v, char* buf, size_t n){
+  if(std::isnan(v)){ snprintf(buf, n, "nan"); return buf; }
+  float a = std::fabs(v);
+  int dp = 6;
+  if(a >= 1.0f){ dp = 6 - (int)std::floor(std::log10(a)); }
+  if(dp < 0) dp = 0;
+  if(dp > 9) dp = 9;
+  snprintf(buf, n, "%.*f", dp, v);
+  return buf;
+}
+
 Cal::Cal(){
-  // Nothing to be done here
+  for(size_t g = 0; g < MAX_QUANTITIES; g++){
+    for(size_t s = 0; s < MAX_SENSORS; s++) _zero_time[g][s] = NO_CAL_TIME;
+    _diff_low_time[g] = NO_CAL_TIME;
+  }
+}
+
+int Cal::_qidx(const String& gas) const {
+  for(size_t i = 0; i < _quantities.size(); i++) if(_quantities[i] == gas) return (int)i;
+  return -1;
 }
 
 /*
@@ -298,11 +327,6 @@ void Cal::commit_session(void){
   }
 }
 
-void Cal::force_cal_time_reference(unsigned long secs_since_midnight){
-  zero_cal_time_s = secs_since_midnight;
-  diff_low_cal_time_s = secs_since_midnight;
-}
-
 void Cal::discard_session(void){
   if(!_session){ return; }
   size_t dropped = _pending.size();
@@ -359,8 +383,10 @@ void Cal::show_all_calibrations(std::vector<String> quantities, int numSensors) 
         for (auto& calType : calTypes) {
           // In the case of differential calibration, dataType == "ref" is low values and "sen" is high values
           String var_name = dataType + "_" + gas + "_" + String(sensor) + "_" + calType;  // E.g., ref_h2o_1_zero
-          Serial.print("  - "); Serial.print(var_name); Serial.print(": "); //DEBUG
-          Serial.println(read_var(var_name));
+          // Full precision, not Serial.print(float): that rounds to 2 decimals,
+          // which loses real information for a gain near 1.
+          char num[24];
+          Serial.printf("  - %s: %s\n", var_name.c_str(), cal_fmt(read_var(var_name), num, sizeof(num)));
         }
       }
     }
@@ -392,52 +418,50 @@ void Cal::reset_all_calibrations(std::vector<String> quantities, int numSensors)
   Serial.print("Reset "); Serial.print(erased); Serial.println(" calibration value(s)");
 }
 
-int Cal::set_calibration_coeff(String calType, String currentGas, int currentSensor, float ref, float measured, unsigned long secs_since_midnight){
-  // Save the variable to persistent storage
-  String var_reference = "ref_" + currentGas + "_" + String(currentSensor) + "_" + calType; // Actual real zero value
-  String var_measured =  "sen_" + currentGas + "_" + String(currentSensor) + "_" + calType; // Sensor measurement for the zero
-  
-  if(calType == "zero"){
-    zero_cal_time_s = secs_since_midnight;
-  }
+int Cal::set_calibration_coeff(String calType, String currentGas, int currentSensor, float ref, float measured, unsigned long now_s){
+  int g = _qidx(currentGas);
+  if(g < 0 || currentSensor < 0 || currentSensor >= (int)MAX_SENSORS){ return(8); } // Error 8: no such quantity/sensor
+  unsigned long& zero_time = _zero_time[g][currentSensor];
 
-  // Time since the zero calibration. Both times are seconds since midnight, so
-  // the difference is negative when the clock passed midnight in between; the
-  // subtraction has to be done signed for that to be visible at all.
-  if(zero_cal_time_s == NO_CAL_TIME){
-    // No zero calibration has been done since the logger was switched on
-    if(calType == "span"){
-      Serial.println("No zero calibration since power-on. Redo 0 calibration");
-      return(1); // Error 1: no usable zero calibration to compare against
+  if(calType == "zero"){
+    zero_time = now_s;
+  } else if(calType == "span"){
+    if(zero_time == NO_CAL_TIME){
+      Serial.println("No zero calibration of this sensor since power-on. Do the zero first");
+      return(7); // Error 7: no zero calibration to compare against
+    }
+    // Monotonic seconds, so a plain difference: no midnight wrap to undo, and
+    // no dependence on a GPS fix. This used to be GPS seconds-since-midnight,
+    // which is 0 without a fix - and rejected every span as "too soon".
+    unsigned long secs_since_zero_cal = now_s - zero_time;
+    Serial.print("Secs since zero cal: "); Serial.println(secs_since_zero_cal);
+    // Tests if too little or too much time has passed since zero calibration. For temperature we allow long time intervals
+    if((secs_since_zero_cal > 7200) && (currentGas != "temperature")){
+      Serial.println(">2h since zero calibration. Redo 0 calibration");
+      return(1); // Error 1: Too much time since zero calibration
+    } else if(secs_since_zero_cal < 10){
+      Serial.println("<10s since zero calibration. Are you sure the span gas is stable?");
+      return(2); // Error 2: Too little time since zero calibration
     }
   }
-  long secs_since_zero_cal = (long)secs_since_midnight - (long)zero_cal_time_s;
-  if(secs_since_zero_cal < 0){
-    secs_since_zero_cal += 86400; // Time counting went across midnight, wrap around
-  }
-  Serial.print("Secs since zero cal: "); Serial.println(secs_since_zero_cal);
+  set_calibration_point(calType, currentGas, currentSensor, ref, measured);
+  return(0);
+}
 
-  // Tests if too little or too much time has passed since zero calibration. For temperature we allow long time intervals
-  if((calType == "span") && (secs_since_zero_cal > 7200) && (currentGas != "temperature")){
-    Serial.println(">2h since zero calibration. Redo 0 calibration");
-    return(1); // Error 1: Too much time since zero calibration
-  } else if((calType == "span") && (secs_since_zero_cal < 10)){
-    Serial.println("<10s since zero calibration. Are you sure the span gas is stable?");
-    return(2); // Error 2: Too little time since zero calibration
-  } else if (calType != "span"){
-    Serial.println("Zero calibration:");
-  } else {
-    Serial.println("Span calibration:");
-  }
-  // Update the values
-  Serial.print("    var: "); Serial.print(var_reference); Serial.print(" - "); Serial.println(ref);
-  Serial.print("    mes: "); Serial.print(var_measured); Serial.print(" - "); Serial.println(measured);
+bool Cal::put_value(String name, float val){
+  if(_slot(std::string(name.c_str())) < 0){ return(false); }
+  update_var(name, val);
+  return(true);
+}
+
+void Cal::set_calibration_point(String calType, String currentGas, int currentSensor, float ref, float measured){
+  String var_reference = "ref_" + currentGas + "_" + String(currentSensor) + "_" + calType; // Actual real value
+  String var_measured =  "sen_" + currentGas + "_" + String(currentSensor) + "_" + calType; // Sensor measurement for it
+  char a[24], b[24];
+  Serial.printf("    %s = %s, %s = %s\n", var_reference.c_str(), cal_fmt(ref, a, sizeof(a)),
+                var_measured.c_str(), cal_fmt(measured, b, sizeof(b)));
   update_var(var_reference, ref);
   update_var(var_measured, measured);
-
-  Serial.print("Setting: "); Serial.print(var_measured); Serial.print(" - "); Serial.println(var_reference);//DEBUG
-
-  return(0);
 }
 
 float Cal::read_calibration_var(String dataType, String calType, String currentGas, int currentSensor){
@@ -503,15 +527,13 @@ Cal::CalibrationCoeffs Cal::get_calibration_coefficients(String currentGas, int 
     if (Utils::is_near_zero(var_sen_span - var_sen_zero)) {
       coeffs.flag = -1;
       coeffs.gain = 1.0f; coeffs.offset = 0.0f;
-      Serial.print(currentGas);Serial.print(" sensor ");Serial.print(currentSensor);
-      Serial.println(": Absolute present but sensor span==zero -> returning raw (-1).");
+      CAL_TRACE(currentGas, currentSensor, "Absolute present but sensor span==zero -> returning raw (-1).");
       return coeffs;
     }
     coeffs.gain = (var_ref_span - var_ref_zero) / (var_sen_span - var_sen_zero);
     coeffs.offset = var_ref_zero - coeffs.gain * var_sen_zero;
     coeffs.flag = 0;
-    Serial.print(currentGas);Serial.print(" sensor ");Serial.print(currentSensor);
-    Serial.println(": Return full absolute calibration (flag 0).");
+    CAL_TRACE(currentGas, currentSensor, "Return full absolute calibration (flag 0).");
     return coeffs;
   }
 
@@ -522,8 +544,7 @@ Cal::CalibrationCoeffs Cal::get_calibration_coefficients(String currentGas, int 
     if (Utils::is_near_zero(S_high - S_low)) {
       // cannot compute differential slope meaningfully
       coeffs.flag = -1; coeffs.gain = 1.0f; coeffs.offset = 0.0f;
-      Serial.print(currentGas);Serial.print(" sensor ");Serial.print(currentSensor);
-      Serial.println(": Differential present but sensor slope zero -> returning raw (-1).");
+      CAL_TRACE(currentGas, currentSensor, "Differential present but sensor slope zero -> returning raw (-1).");
       return coeffs;
     }
 
@@ -538,8 +559,7 @@ Cal::CalibrationCoeffs Cal::get_calibration_coefficients(String currentGas, int 
     if ((has(var_ref_zero) && has(var_sen_zero)) || (has(var_ref_span) && has(var_sen_span))) {
       if (currentSensor == 0) {
         coeffs.flag = -1; coeffs.gain = 1.0f; coeffs.offset = 0.0f;
-        Serial.print(currentGas);Serial.print(" sensor ");Serial.print(currentSensor);
-        Serial.println(": currentSensor==0 and has absolute partial: do not apply differential to reference -> raw (-1).");
+        CAL_TRACE(currentGas, currentSensor, "currentSensor==0 and has absolute partial: do not apply differential to reference -> raw (-1).");
         return coeffs;
       } else {
         // sensor 1: differential gain & offset from diffs, plus adjust offset to align with absolute point(s)
@@ -556,8 +576,7 @@ Cal::CalibrationCoeffs Cal::get_calibration_coefficients(String currentGas, int 
         coeffs.flag = 1;
         coeffs.gain = gain_diff;
         coeffs.offset = adj_offset;
-        Serial.print(currentGas);Serial.print(" sensor ");Serial.print(currentSensor);
-        Serial.println(": Differential + absolute offset computed for currentSensor (flag 1).");
+        CAL_TRACE(currentGas, currentSensor, "Differential + absolute offset computed for currentSensor (flag 1).");
         return coeffs;
       }
     }
@@ -568,8 +587,7 @@ Cal::CalibrationCoeffs Cal::get_calibration_coefficients(String currentGas, int 
         // Use differential mapping and otherSensor absolute offset to compute equivalent offset for currentSensor.
         // Since sensor0 is reference, leave it raw.
         coeffs.flag = -1; coeffs.gain = 1.0f; coeffs.offset = 0.0f;
-        Serial.print(currentGas);Serial.print(" sensor ");Serial.print(currentSensor);
-        Serial.println(": currentSensor==0 and other sensor has absolute -> reference kept raw (flag -1).");
+        CAL_TRACE(currentGas, currentSensor, "currentSensor==0 and other sensor has absolute -> reference kept raw (flag -1).");
         return coeffs;
       } else {
         // currentSensor == 1, compute differential then adjust offset to match otherSensor's absolute pair
@@ -584,8 +602,7 @@ Cal::CalibrationCoeffs Cal::get_calibration_coefficients(String currentGas, int 
         coeffs.flag = 1;
         coeffs.gain = gain_diff;
         coeffs.offset = adj_offset;
-        Serial.print(currentGas);Serial.print(" sensor ");Serial.print(currentSensor);
-        Serial.println(": Differential + offset computed for currentSensor using otherSensor absolute (flag 1).");
+        CAL_TRACE(currentGas, currentSensor, "Differential + offset computed for currentSensor using otherSensor absolute (flag 1).");
         return coeffs;
       }
     }
@@ -594,15 +611,13 @@ Cal::CalibrationCoeffs Cal::get_calibration_coefficients(String currentGas, int 
     if (!has(other_ref_zero) && !has(other_ref_span) && !has(var_ref_zero) && !has(var_ref_span)) {
       if (currentSensor == 0) {
         coeffs.flag = -1; coeffs.gain = 1.0f; coeffs.offset = 0.0f;
-        Serial.print(currentGas);Serial.print(" sensor ");Serial.print(currentSensor);
-        Serial.println(": No absolute pairs anywhere: currentSensor==0 -> raw (-1).");
+        CAL_TRACE(currentGas, currentSensor, "No absolute pairs anywhere: currentSensor==0 -> raw (-1).");
         return coeffs;
       } else {
         coeffs.flag = 2; // differential only
         coeffs.gain = gain_diff;
         coeffs.offset = offset_diff;
-        Serial.print(currentGas);Serial.print(" sensor ");Serial.print(currentSensor);
-        Serial.println(": Differential only for sensor1 (flag 2).");
+        CAL_TRACE(currentGas, currentSensor, "Differential only for sensor1 (flag 2).");
         return coeffs;
       }
     }
@@ -615,12 +630,10 @@ Cal::CalibrationCoeffs Cal::get_calibration_coefficients(String currentGas, int 
     coeffs.gain = 1.0f;
     if (has(var_ref_zero) && has(var_sen_zero)) {
       coeffs.offset = var_ref_zero - var_sen_zero;
-      Serial.print(currentGas);Serial.print(" sensor ");Serial.print(currentSensor);
-      Serial.println(": Absolute zero pair present -> simple absolute offset (flag 4).");
+      CAL_TRACE(currentGas, currentSensor, "Absolute zero pair present -> simple absolute offset (flag 4).");
     } else {
       coeffs.offset = var_ref_span - var_sen_span;
-      Serial.print(currentGas);Serial.print(" sensor ");Serial.print(currentSensor);
-      Serial.println(": Absolute span pair present -> simple absolute offset (flag 4).");
+      CAL_TRACE(currentGas, currentSensor, "Absolute span pair present -> simple absolute offset (flag 4).");
     }
     return coeffs;
   }
@@ -630,8 +643,7 @@ Cal::CalibrationCoeffs Cal::get_calibration_coefficients(String currentGas, int 
   if ( (has(R_low) && has(S_low)) || (has(R_high) && has(S_high)) ) {
     if (currentSensor == 0) {
       coeffs.flag = -1; coeffs.gain = 1.0f; coeffs.offset = 0.0f;
-      Serial.print(currentGas);Serial.print(" sensor ");Serial.print(currentSensor);
-      Serial.println(": Only partial diffs and currentSensor==0 -> raw (-1).");
+      CAL_TRACE(currentGas, currentSensor, "Only partial diffs and currentSensor==0 -> raw (-1).");
       return coeffs;
     } else {
       // currentSensor == 1 -> differential offset only
@@ -639,8 +651,7 @@ Cal::CalibrationCoeffs Cal::get_calibration_coefficients(String currentGas, int 
       coeffs.gain = 1.0f;
       if (has(R_low) && has(S_low)) coeffs.offset = R_low - S_low;
       else coeffs.offset = R_high - S_high;
-      Serial.print(currentGas);Serial.print(" sensor ");Serial.print(currentSensor);
-      Serial.println(": Partial diffs -> differential offset for sensor1 (flag 3).");
+      CAL_TRACE(currentGas, currentSensor, "Partial diffs -> differential offset for sensor1 (flag 3).");
       return coeffs;
     }
   }
@@ -704,15 +715,13 @@ int Cal::fix_calibration_coefficients(String currentGas, int currentSensor){
     if (std::isnan(cur_low) || std::isnan(other_low)){
 	    update_var("ref_" + currentGas + "_" + String(currentSensor) + "_diff", cur_sen_zero); // current sensor, low value
 	    update_var("ref_" + currentGas + "_" + String(otherSensor) + "_diff", other_sen_zero); // other sensor, low value
-      Serial.print(currentGas);Serial.print(" sensor ");Serial.print(currentSensor);
-      Serial.println(": Created missing differential entries from full absolute pairs.");
+      CAL_TRACE(currentGas, currentSensor, "Created missing differential entries from full absolute pairs.");
       return 0;
 	  }
     if (std::isnan(cur_high) || std::isnan(other_high)){
 	    update_var("sen_" + currentGas + "_" + String(currentSensor) + "_diff", cur_sen_span); // current sensor, high value
 	    update_var("sen_" + currentGas + "_" + String(otherSensor) + "_diff", other_sen_span); // other sensor, high value
-      Serial.print(currentGas);Serial.print(" sensor ");Serial.print(currentSensor);
-      Serial.println(": Created missing differential entries from full absolute pairs.");
+      CAL_TRACE(currentGas, currentSensor, "Created missing differential entries from full absolute pairs.");
       return 0;
 	  }
   }
@@ -925,9 +934,12 @@ String Cal::get_all_cal_data(std::vector<String> quantities, int numSensors){
         }
       }
       // Adds the coefficients (slope/gain & intercept/offset)
+      // Full precision: String(float) rounds to 2 decimals, which turned a gain
+      // of 1.00437 into "1.00" in the one record of the calibration on the card.
       coeffs = get_calibration_coefficients(gas, sensor);
-      cal_data += String(coeffs.gain) + ",";
-      cal_data += String(coeffs.offset) + ",";
+      char num[24];
+      cal_data += String(cal_fmt(coeffs.gain, num, sizeof(num))) + ",";
+      cal_data += String(cal_fmt(coeffs.offset, num, sizeof(num))) + ",";
       cal_data += String(coeffs.flag) + ",";
     }
   }
@@ -937,7 +949,10 @@ String Cal::get_all_cal_data(std::vector<String> quantities, int numSensors){
 // dataType is "ref" or "sen", where "ref" is the low value and "sen" is high value
 int Cal::set_differential_coeff(String dataType, String currentGas,
                                 float sen0_measurement, float sen1_measurement,
-                                unsigned long secs_since_midnight){
+                                unsigned long now_s, float min_separation){
+  int g = _qidx(currentGas);
+  if(g < 0){ return(8); } // Error 8: no such quantity
+  unsigned long& low_time = _diff_low_time[g];
   // Save the variable to persistent storage
   String var_sen0 = dataType + "_" + currentGas + "_0_diff"; // Sensor 1 value, e.g. ref_co2_1_diff
   String var_sen1 = dataType + "_" + currentGas + "_1_diff"; // Sensor 2 value
@@ -945,34 +960,29 @@ int Cal::set_differential_coeff(String dataType, String currentGas,
   // First check if the value of "ref" (low) is too similar to that of "sen" (high)
   float var_sen0_low = read_var("ref_" + currentGas + "_0_diff");
   float var_sen1_low = read_var("ref_" + currentGas + "_1_diff");
-  if((dataType == "sen") &
-     ((std::fabs(sen0_measurement - var_sen0_low) < 100) |
-      (std::fabs(sen1_measurement - var_sen1_low) < 100))){
+  if((dataType == "sen") &&
+     ((std::fabs(sen0_measurement - var_sen0_low) < min_separation) ||
+      (std::fabs(sen1_measurement - var_sen1_low) < min_separation))){
     Serial.println("High calibration value too similar or below that of low calibration. Please repeat calibration");
     // Therefore, set to 0 and to the difference so that the "high" calibration value gets ignored
     // This results in a slope of 1 and an intercept that always yields just the plain difference
     update_var(var_sen0, 0);
     update_var(var_sen1, read_var("ref_" + currentGas + "_1_diff")); // Theoretically it should be ref_2 - ref_1, but ref_1=0
-    return(1); // Error 1 = Not enough difference between high and low values
+    return(6); // Error 6 = Not enough difference between high and low values
   }
 
   // Calculate time between calibrations
   if(dataType == "ref"){
-    diff_low_cal_time_s = secs_since_midnight;
+    low_time = now_s;
   }
-  if(diff_low_cal_time_s == NO_CAL_TIME){
+  if(low_time == NO_CAL_TIME){
     // No low calibration has been done since the logger was switched on
     Serial.println("No low calibration since power-on. Do the low calibration first");
     return(5); // Error 5 = No "low" calibration to compare against
   }
-  // Calculated time is 0 when "ref" (i.e., the low diff calibration)
-  // Otherwise it's a known number of seconds. Both times are seconds since
-  // midnight, so the subtraction has to be signed for a value from before
-  // midnight to show up as negative rather than as a huge positive number.
-  long time_since_last_cal = (long)secs_since_midnight - (long)diff_low_cal_time_s;
-  if(time_since_last_cal < 0){
-    time_since_last_cal += 86400; // Time counting went across midnight, wrap around
-  }
+  // 0 for the low calibration itself, otherwise the seconds since it. Monotonic,
+  // so a plain difference.
+  unsigned long time_since_last_cal = now_s - low_time;
   Serial.print("Secs since diff low cal: "); Serial.println(time_since_last_cal);
 
   // Check how much time has passed
@@ -982,7 +992,7 @@ int Cal::set_differential_coeff(String dataType, String currentGas,
   } else if((time_since_last_cal > 600)  && (currentGas != "temperature")){ // >10min. To do a simple offset calibration, wait 10min then click "diff span"
     // A simple offset calibration, i.e. there won't be a linear equation
     Serial.println(">10min since low calibration. Apply simple offset, not linear equation");
-    diff_low_cal_time_s = NO_CAL_TIME;
+    low_time = NO_CAL_TIME;
     if(dataType == "sen"){
       // Set to 0 and to the difference so that the "high" calibration value gets ignored
       // This results in a slope of 1 and an intercept that always yields just the plain difference
