@@ -1,0 +1,153 @@
+# Datalogger calibrator
+
+A small desktop app that drives a calibration over the logger's USB port and keeps
+the record on the PC.
+
+- On connecting, it **sets the logger's clock from this PC** and checks that it
+  took (within ±2 s). Until then calibration is blocked, so no record carries a
+  wrong time.
+- A **live figure** follows every sensor of the selected quantity, raw and
+  calibrated. When a step is sent, it marks the moment, shades the ten-reading
+  measurement and writes the result next to it, so you can see the step take
+  effect.
+- It keeps two CSV files in a folder you choose (default
+  `Documents\datalogger-calibration`):
+  - `calibrations.csv`: one row per quantity and sensor, written whenever a
+    session is saved, or when you press *Export snapshot*.
+  - `steps.csv`: one row per calibration step, accepted or rejected, with the
+    reason.
+
+## Run it
+
+### From the portable build
+
+Unzip `DataloggerCalibrator-<version>-win64.zip` anywhere and start
+`DataloggerCalibrator\DataloggerCalibrator.exe`. No installation and no Python are
+needed. Settings (folder, port) are kept in `DataloggerCalibrator.ini` next to the
+exe when that folder is writable.
+
+### From source
+
+```powershell
+cd tools\calibrator
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\python calibrator.py
+```
+
+## Build the portable version
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\calibrator\build.ps1
+```
+
+The script:
+1. Creates `.venv` and installs the requirements, PyInstaller and pytest.
+2. Runs the tests.
+3. Writes `tools\calibrator\dist\DataloggerCalibrator-<git hash>-win64.zip`.
+
+It looks for Python in this order: the `py` launcher, `python` on PATH, then the
+Python PlatformIO installs for itself. You can also pass `-Python <path>`.
+
+## A calibration, step by step
+
+1. Plug the logger in, choose its port (it is listed first) and press
+   **Connect**. The app reads the logger's identity and sets its clock. The port
+   is opened without toggling DTR/RTS, so the logger is **not** reset.
+2. **Start session.** Nothing is written to the logger's flash until *Save &
+   close*, and *Discard* throws everything away.
+3. Pick the **quantity** and the **sensor**. Sensor numbers are 0-based, as in
+   the console commands. Watch the live figure; the σ10s readout (standard
+   deviation over the last 10 s) shows when the reference has settled.
+4. Do the steps. Each one measures for about 10 s.
+   - **Zero:** enter the reference in the unit shown, then *Calibrate zero*.
+   - **Span:** at least 10 s and at most 2 h after the zero of the same sensor
+     (no upper limit for temperature). For h2o the span reference is the **dew
+     point** of the generator in °C.
+   - **Differential:** *low point* then *high point*, 10 s to 10 min apart,
+     with both sensors seeing the same air. Later than 10 min, only an offset is
+     applied.
+   - **Pressure is offset-only:** enter a reference barometer reading in Pa and
+     press *Set offset*.
+   - **Enter values by hand…** stores certificate values (a reference and what
+     the sensor read) without measuring.
+5. **Save & close.** The coefficients are written on the logger, and a snapshot
+   goes to `calibrations.csv`.
+
+## Back up and restore
+
+Flashing the logger's filesystem (`pio run -t uploadfs`, needed after changing
+the web page) **erases its stored calibration**. Before you do it:
+
+1. **Back up coefficients** saves every stored calibration point to
+   `calbackup_<device>_<MAC>_<time>.json` in the chosen folder, and adds a
+   `backup` snapshot to `calibrations.csv`.
+2. Flash the filesystem, reconnect, then **Restore from backup…** and pick the
+   file.
+
+The restore writes each stored point exactly as backed up, including the
+differential points that *Enter values by hand* cannot reach. Points that were
+empty in the backup are cleared. Values are sent one at a time, each
+acknowledged by the logger, inside a session of its own:
+- if any value is refused, the session is discarded and nothing changes;
+- otherwise everything is saved in one write, read back and compared with the
+  backup.
+
+The restore warns before writing values to a different logger than the one
+they came from (by MAC address), because calibration belongs to the individual
+sensors. Quantities or sensors the logger does not have are skipped and listed.
+
+What is backed up is the stored points (references and sensor readings), not
+gain and offset. The logger derives those from the points, so restoring the
+points restores the coefficients exactly. When saving, the logger also fills in
+points it can derive from others; the read-back lists any such additions.
+
+The **Console** tab shows everything the logger prints, and you can type any
+command there (for example `show_cal`). Only one program can hold the serial
+port, so close PlatformIO's monitor first.
+
+## CSV columns
+
+`calibrations.csv`:
+
+| Column | Meaning |
+|---|---|
+| `pc_utc`, `logger_utc` | When it was written, by the PC and by the logger (ISO 8601, UTC) |
+| `event` | `save` (session saved), `export` (snapshot button), `backup` or `restore` |
+| `logger_mac`, `device`, `firmware` | Which logger |
+| `session_id` | PC time the session was started |
+| `quantity`, `unit`, `sensor` | What the row is about |
+| `gain`, `offset` | The correction applied: calibrated = gain × raw + offset |
+| `flag`, `flag_text` | Which calibration produced it: -1 raw, 0 two-point, 1-3 differential, 4 single-point offset |
+| `ref_zero`, `sen_zero`, `ref_span`, `sen_span` | Reference value and the sensor's reading at it, for zero and span |
+| `ref_diff`, `sen_diff` | The sensor's reading at the differential low and high point |
+
+`steps.csv` has one row per step:
+- `kind`: zero, span or diff
+- `point`: low or high, for diff
+- `reference` and `measured`: in the quantity's unit. An h2o span reference has
+  already been converted from the dew point.
+- `accepted`, `code` and `reason`
+- `manual`: 1 for values entered by hand
+
+## Protocol
+
+The app uses the firmware's machine-readable commands. Each one answers with a
+single line `@<type> {json}`:
+
+| Command | Reply |
+|---|---|
+| `calinfo` | `@info`: device, firmware, board, MAC, the logger's UTC epoch, clock source |
+| `caljson` | `@cal`: every quantity with its units, allowed steps, sensor count, and per sensor the coefficients and stored points |
+| `calstat` | `@live`: session state and a fresh raw/calibrated reading of every sensor of the selected quantity |
+| `calput/<name>/<value or nan>` | `@put {"name","ok"}`: writes one stored point (for restore; needs a session) |
+| *(during a step)* | `@sample` for each of the ten readings, then `@step` with the result |
+
+The rest is the logger's normal command set (`cal_start`, `cal/zero/...`,
+`settime/...`), described in the main README.
+
+## Tests
+
+```powershell
+tools\calibrator\.venv\Scripts\python -m pytest tools\calibrator\tests
+```

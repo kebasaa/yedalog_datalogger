@@ -19,3 +19,12 @@ test_analysis/IMPROVEMENTS.md
 /test_analysis/figures/.mplconfig
 /test_analysis/.ipynb_checkpoints
 /scripts/__pycache__
+
+# tools/calibrator: venv, PyInstaller output, portable settings
+/tools/calibrator/.venv
+/tools/calibrator/build
+/tools/calibrator/dist
+/tools/calibrator/*.spec
+/tools/calibrator/*.ini
+__pycache__/
+.pytest_cache/
