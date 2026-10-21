@@ -4,9 +4,10 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 
-# Asynchronous datalogger using ESP8266
+# Yedalog: Asynchronous datalogger
 
-Asynchronous datalogger using ESP8266 for logging scientific sensors to MicroSD
+Yedalog is an asynchronous datalogger using ESP8266 or ESP32 for logging
+scientific sensors to MicroSD
 
 ## Offline dashboard
 
@@ -396,7 +397,7 @@ To be done:
 ## How to Cite
 
 This citation does not work yet. Simply cite the github repository as a website for now:
-Muller (2025). *datalogger_esp8266: Asynchronous datalogger using ESP8266*
+Muller (2025). *yedalog_datalogger: Asynchronous datalogger*
 
 ## License
 
