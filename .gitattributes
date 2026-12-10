@@ -1,2 +1,7 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Patches must reach git apply byte-exact. With text=auto and core.autocrlf=true
+# they were checked out with CRLF, and h4plugins.patch then failed to apply to
+# a freshly downloaded H4Plugins, breaking the build on any new Windows clone.
+*.patch text eol=lf
