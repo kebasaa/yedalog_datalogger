@@ -1,0 +1,46 @@
+# Builds the portable YedaCalibrator (tools/calibrator) on Windows and attaches
+# YedaCalibrator-<tag>-win64.zip to every published GitHub release. A manual run
+# (Actions tab, "Run workflow") builds the same zip as a workflow artifact.
+name: Calibrator release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build, test and zip
+        shell: pwsh
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          $version = if ($env:TAG) { $env:TAG } else { $env:GITHUB_SHA.Substring(0, 7) }
+          ./tools/calibrator/build.ps1 -Python python -Version $version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YedaCalibrator-win64
+          path: tools/calibrator/dist/YedaCalibrator-*-win64.zip
+          if-no-files-found: error
+
+      - name: Attach the zip to the release
+        if: github.event_name == 'release'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release upload $env:TAG "tools/calibrator/dist/YedaCalibrator-$env:TAG-win64.zip" `
+            --clobber --repo $env:GITHUB_REPOSITORY

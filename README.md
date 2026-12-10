@@ -33,8 +33,11 @@ connection is needed and nothing is loaded from a CDN. It scales from a phone
 in the field to a desktop browser, and follows your system's light or dark
 theme.
 
-For a full calibration with a live plot and a record kept on the PC, use the
-calibrator app in [`tools/calibrator/`](tools/calibrator/README.md) over USB.
+For a full calibration with a live plot and a record kept on the PC, use
+**YedaCalibrator** over USB: download `YedaCalibrator-<version>-win64.zip` from
+the [releases](https://github.com/kebasaa/yedalog_datalogger/releases), unpack it
+anywhere and double-click `YedaCalibrator.exe`. See
+[`tools/calibrator/`](tools/calibrator/README.md).
 
 > The web interface lives in `web/src/`. A pre-build script minifies and gzips
 > it into `data/h4/`, so after changing it you must upload the filesystem as

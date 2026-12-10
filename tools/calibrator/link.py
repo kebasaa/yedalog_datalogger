@@ -21,8 +21,12 @@ BAUD = 115200
 PREFERRED_VIDS = (0x303A, 0x1A86, 0x10C4)
 
 
-def list_ports() -> list[tuple[str, str]]:
-    """(device, description) pairs, most likely logger first."""
+def is_logger_vid(vid) -> bool:
+    return (vid or 0) in PREFERRED_VIDS
+
+
+def list_ports() -> list[tuple[str, str, bool]]:
+    """(device, description, likely a logger) triples, most likely logger first."""
     ports = list(serial.tools.list_ports.comports())
 
     def rank(p):
@@ -30,7 +34,7 @@ def list_ports() -> list[tuple[str, str]]:
         return PREFERRED_VIDS.index(vid) if vid in PREFERRED_VIDS else len(PREFERRED_VIDS)
 
     ports.sort(key=lambda p: (rank(p), p.device))
-    return [(p.device, p.description or p.device) for p in ports]
+    return [(p.device, p.description or p.device, is_logger_vid(p.vid)) for p in ports]
 
 
 class _Worker(QObject):

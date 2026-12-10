@@ -28,6 +28,10 @@ STEP_TIMEOUT_S = 25          # a step takes ~11 s; give up waiting after this
 CLOCK_TOLERANCE_S = 2
 MESSAGE_WINDOW_S = 3.0       # plain console lines this soon after a command go to the status bar
 PUT_TIMEOUT_S = 5.0          # a restore gives up if one value is not acknowledged in this time
+INFO_RESEND_S = 2.0          # ask calinfo again once: USB CDC can drop the first line after enumerating
+INFO_TIMEOUT_S = 6.0         # then explain why nothing happens
+PORT_SCAN_S = 2.0            # while not connected, look for newly plugged-in ports this often
+MIN_FIRMWARE = "6350be8"     # first firmware with calinfo / caljson / calstat
 
 
 def default_folder() -> Path:
@@ -93,7 +97,7 @@ class MainWindow(QMainWindow):
     def __init__(self, settings: QSettings):
         super().__init__()
         self.settings = settings
-        self.setWindowTitle("Datalogger calibrator")
+        self.setWindowTitle("Yeda calibrator")
         self.resize(1300, 820)
 
         self.link = Link(self)
@@ -110,6 +114,12 @@ class MainWindow(QMainWindow):
         self.phase = ""
         self.clock_ok = False
         self.clock_offset: Optional[int] = None
+        # Waiting for @info: when calinfo was sent, whether it was re-sent
+        self.info_wait: Optional[float] = None
+        self.info_resent = False
+        # Serial ports seen at the last scan, and when it ran
+        self.port_devs: tuple = ()
+        self.last_scan = 0.0
         # Session and step bookkeeping
         self.session_id = ""
         self.snapshot_event = ""           # "save" | "export" when the next @cal is to be written
@@ -140,7 +150,7 @@ class MainWindow(QMainWindow):
         self.port_box.setMinimumWidth(260)
         refresh = QPushButton("↻")
         refresh.setToolTip("Look for serial ports again")
-        refresh.clicked.connect(self._refresh_ports)
+        refresh.clicked.connect(lambda: self._refresh_ports())
         self.connect_btn = QPushButton("Connect")
         self.connect_btn.clicked.connect(self._toggle_connect)
         self.clock_btn = QPushButton("Set clock again")
@@ -163,7 +173,6 @@ class MainWindow(QMainWindow):
         split.setSizes([400, 900])
         root.addWidget(split, 1)
         self.setCentralWidget(central)
-        self.statusBar().showMessage("Choose the logger's port and press Connect")
 
     def _build_controls(self) -> QWidget:
         panel = QWidget()
@@ -354,23 +363,46 @@ class MainWindow(QMainWindow):
         return tabs
 
     # =========================================================== connection ==
-    def _refresh_ports(self):
-        last = self.settings.value("port", "")
+    def _refresh_ports(self, auto: bool = False):
+        """Fill the port list. Done at start, by the ↻ button, and on its own
+        (auto) whenever the set of ports changes while not connected, so a
+        logger plugged in later turns up and is selected without a click."""
+        self.last_scan = time.time()
+        ports = list_ports()
+        devs = tuple(dev for dev, _, _ in ports)
+        if auto and devs == self.port_devs:
+            return
+        before = set(self.port_devs)
+        current = self.port_box.currentData() if auto else self.settings.value("port", "")
+        self.port_devs = devs
         self.port_box.clear()
-        for dev, desc in list_ports():
+        for dev, desc, _ in ports:
             self.port_box.addItem(f"{dev} - {desc}", dev)
-        i = self.port_box.findData(last)
+        loggers = [dev for dev, _, logger in ports if logger]
+        new_loggers = [dev for dev in loggers if dev not in before]
+        pick = (new_loggers[0] if auto and new_loggers
+                else current if current in devs
+                else loggers[0] if loggers else None)
+        i = self.port_box.findData(pick)
         if i >= 0:
             self.port_box.setCurrentIndex(i)
+        if self.link._worker is None:
+            if loggers:
+                self.statusBar().showMessage("Choose the logger's port and press Connect")
+            else:
+                self.statusBar().showMessage("No logger found - plug it in via USB "
+                                             "(the port list updates by itself)")
 
     def _toggle_connect(self):
         if self.link._worker:
             self.link.close()
             self.phase = ""
             self.clock_ok = False
+            self.info_wait = None
             self.connect_btn.setText("Connect")
             self.device_lbl.setText("Not connected")
             self._set_enabled()
+            self._refresh_ports(auto=True)
             return
         port = self.port_box.currentData()
         if not port:
@@ -385,11 +417,41 @@ class MainWindow(QMainWindow):
         self._log(f"# {msg}")
         if up:
             self.phase = "info1"
-            self.link.send(P.CMD_INFO)
+            self._ask_info()
         else:
             self.clock_ok = False
             self.phase = ""
+            self.info_wait = None
         self._set_enabled()
+
+    def _ask_info(self):
+        """Send calinfo and start waiting for its @info, so _tick can tell when
+        no answer comes."""
+        if not self.link.connected:
+            return
+        self.link.send(P.CMD_INFO)
+        self.info_wait = time.time()
+        self.info_resent = False
+
+    def _check_info_wait(self):
+        if self.info_wait is None or not self.link.connected:
+            return
+        waited = time.time() - self.info_wait
+        if waited > INFO_TIMEOUT_S:
+            # Stop waiting, but leave the phase: a late @info still carries on
+            self.info_wait = None
+            port = self.port_box.currentData() or "this port"
+            msg = (f"No answer from a logger on {port}. Either this is not the logger's port, "
+                   f"or its firmware is older than the calibrator (it needs {MIN_FIRMWARE} or "
+                   "later: pio run -e esp32s3-devkitc -t upload). The Console tab shows what "
+                   "the port prints, and commands can still be typed there.")
+            self.device_lbl.setText(f'<span style="color:#b00020">No answer from a logger on '
+                                    f'{port} - see the status bar</span>')
+            self.statusBar().showMessage(msg)
+            self._log(f"# {msg}")
+        elif waited > INFO_RESEND_S and not self.info_resent:
+            self.info_resent = True
+            self.link.send(P.CMD_INFO)
 
     def _start_clock_set(self):
         """Send settime just after a whole second on the PC clock, so the logger's
@@ -406,10 +468,11 @@ class MainWindow(QMainWindow):
         self.link.send(P.cmd_settime(now))
         self._log(f"> {P.cmd_settime(now)}")
         self.phase = "info2"
-        QTimer.singleShot(1500, lambda: self.link.send(P.CMD_INFO))
+        QTimer.singleShot(1500, self._ask_info)
 
     def _on_info(self, info: P.LoggerInfo):
         self.info = info
+        self.info_wait = None
         offset = None if info.utc is None else int(info.utc - int(time.time()))
         self.clock_offset = offset
         off_txt = "no clock" if offset is None else f"clock {offset:+d} s from PC"
@@ -794,6 +857,9 @@ class MainWindow(QMainWindow):
     # ============================================================== periodic ==
     def _tick(self):
         self.plot.tick()
+        if self.link._worker is None and time.time() - self.last_scan >= PORT_SCAN_S:
+            self._refresh_ports(auto=True)
+        self._check_info_wait()
         if self.link.connected and self.phase == "ready":
             self.link.send(P.CMD_LIVE)
         if (self.restore and self.restore["phase"] == "putting"

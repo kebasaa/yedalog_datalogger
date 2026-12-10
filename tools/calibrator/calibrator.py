@@ -1,6 +1,6 @@
-"""Datalogger calibrator - drive a calibration over USB and keep the record on the PC.
+"""YedaCalibrator - drive a datalogger calibration over USB and keep the record on the PC.
 
-    python calibrator.py
+    python calibrator.py      (or YedaCalibrator.exe, built by build.ps1)
 
 On connecting it sets the logger's clock from this PC, then follows the selected
 quantity live. Coefficient snapshots and every calibration step are appended to
@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ui import MainWindow  # noqa: E402
 
-APP_NAME = "DataloggerCalibrator"
+APP_NAME = "YedaCalibrator"
 
 
 def app_dir() -> Path:

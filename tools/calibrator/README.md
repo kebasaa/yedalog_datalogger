@@ -1,4 +1,4 @@
-# Datalogger calibrator
+# YedaCalibrator
 
 A small desktop app that drives a calibration over the logger's USB port and keeps
 the record on the PC.
@@ -19,23 +19,30 @@ the record on the PC.
 
 ## Run it
 
-### From the portable build
+Double-click **`YedaCalibrator.exe`**. No installation and no Python are needed.
 
-Unzip `DataloggerCalibrator-<version>-win64.zip` anywhere and start
-`DataloggerCalibrator\DataloggerCalibrator.exe`. No installation and no Python are
-needed. Settings (folder, port) are kept in `DataloggerCalibrator.ini` next to the
-exe when that folder is writable.
+- **On any PC:** download `YedaCalibrator-<version>-win64.zip` from the
+  repository's [GitHub releases](https://github.com/kebasaa/yedalog_datalogger/releases),
+  unpack it wherever you like (a USB stick works) and start
+  `YedaCalibrator\YedaCalibrator.exe` from there. The app runs from that folder
+  and never unpacks anything itself.
+- **In this repository:** after building it once (below), the app is at
+  `tools\calibrator\dist\YedaCalibrator\YedaCalibrator.exe`.
 
-### From source
+Settings (folder, port) are kept in `YedaCalibrator.ini` next to the exe when
+that folder is writable, otherwise in the user's profile.
 
-```powershell
-cd tools\calibrator
-python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
-.venv\Scripts\python calibrator.py
-```
+Without a logger the window opens with everything greyed out and says *No
+logger found*. Plug the logger in and its port appears and is selected by itself
+within a few seconds.
 
-## Build the portable version
+**The logger needs firmware `6350be8` or later**, which added the commands the
+app talks to (`calinfo`, `caljson`, `calstat`). With older firmware the app
+connects but reports *No answer from a logger* after a few seconds. Flash it with
+`pio run -e esp32s3-devkitc -t upload`. That keeps the stored calibration; only
+`-t uploadfs` erases it (see [Back up and restore](#back-up-and-restore)).
+
+## Build it
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\calibrator\build.ps1
@@ -44,10 +51,21 @@ powershell -ExecutionPolicy Bypass -File tools\calibrator\build.ps1
 The script:
 1. Creates `.venv` and installs the requirements, PyInstaller and pytest.
 2. Runs the tests.
-3. Writes `tools\calibrator\dist\DataloggerCalibrator-<git hash>-win64.zip`.
+3. Freezes the app into `tools\calibrator\dist\YedaCalibrator\` and zips that
+   folder to `dist\YedaCalibrator-<version>-win64.zip` (`<version>` from
+   `git describe`, or `-Version`).
 
-It looks for Python in this order: the `py` launcher, `python` on PATH, then the
+It uses [uv](https://docs.astral.sh/uv/) with its own Python 3.11 when uv is
+installed. Otherwise it looks for the `py` launcher, `python` on PATH, then the
 Python PlatformIO installs for itself. You can also pass `-Python <path>`.
+
+To run from source while working on the app:
+`tools\calibrator\.venv\Scripts\python tools\calibrator\calibrator.py`.
+
+**Releases:** publishing a GitHub release runs
+`.github/workflows/calibrator-release.yml`, which builds the zip on Windows and
+attaches it to the release. Running that workflow by hand (Actions tab) builds
+the same zip as a downloadable workflow artifact.
 
 ## A calibration, step by step
 
