@@ -10,6 +10,12 @@
 #include <stdarg.h>
 #include <functional>
 
+// Kept free on the card on top of a day of logging. Covers what the free-space
+// figure leaves out: the folders themselves, and space lost to power cuts.
+#ifndef SD_RESERVE_BYTES
+#define SD_RESERVE_BYTES (10ULL * 1024ULL * 1024ULL)
+#endif
+
 class MicroSD {
 public:
   enum WriteStatus : uint16_t {
@@ -37,7 +43,10 @@ public:
   float getCapacityMB();
   
   /**
-   * Get free SD card space in MB by summing file sizes in root directory.
+   * Get free SD card space in MB: the size of the volume less every file on it,
+   * subfolders included. Adding up files is far quicker than reading the whole
+   * allocation table. Measured once, then kept up to date as rows are written,
+   * and measured again when a new file is started. -1 if it could not be read.
    */
   float getFreeMB();
 
@@ -49,6 +58,12 @@ public:
 
   /**
    * Append a line to file. If file did not exist, create it & write header_str first.
+   *
+   * Circular storage: before a row goes into data_<YYYYMMDD>.csv or
+   * status_<YYYYMMDD>.csv, the oldest of those files are deleted if a day of
+   * logging plus SD_RESERVE_BYTES no longer fits. Only those two kinds, and only
+   * from days before the file being written: calibration logs, dbg.csv and
+   * anything else on the card are never touched.
    */
   uint16_t write_data(const char* filename,
                       const char* header_str,
@@ -98,6 +113,10 @@ private:
   uint32_t _printFailCount = 0;
   uint32_t _flushFailCount = 0;
   uint32_t _closeFailCount = 0;
+  int64_t  _freeBytes = -1;      // last measured, less what was written since; -1 = unknown
+  bool     _add_used(SdFile& dir, uint32_t clusterBytes, uint64_t& used, uint8_t depth);
+  bool     _measure_free();
+  void     _make_room(uint64_t needed, uint32_t today);
   SdFat    SD;                   // SdFat card object
   SdFile   dataFile;             // file handle
   // CRC functions that allow to ensure data integrity

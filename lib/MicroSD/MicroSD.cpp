@@ -7,6 +7,7 @@ MicroSD::MicroSD() {}
 bool MicroSD::init(uint8_t chipSelect, uint32_t spiSpeed) {
   _chipSelect = chipSelect;
   _spiSpeed = spiSpeed;
+  _freeBytes = -1;               // may be another card
   // Initialize SPI and mount SD card
   if (!SD.begin(chipSelect, spiSpeed)) {
     cardPresent = false;
@@ -27,27 +28,85 @@ float MicroSD::getCapacityMB() {
   return bytes / (1024.0f * 1024.0f);
 }
 
+// Space taken by everything in this folder and below it, in whole clusters.
+bool MicroSD::_add_used(SdFile& dir, uint32_t clusterBytes, uint64_t& used, uint8_t depth) {
+  SdFile entry;
+  while (entry.openNext(&dir, O_READ)) {
+    if (entry.isDir()) {
+      // Every level costs stack, which the ESP8266 has little of.
+      if (depth < 5 && !_add_used(entry, clusterBytes, used, depth + 1)) return false;
+    } else {
+      used += (entry.fileSize() + clusterBytes - 1) / clusterBytes * clusterBytes;
+    }
+    entry.close();
+    yield();                     // a full card holds thousands of files
+  }
+  return dir.getError() == 0;
+}
+
+bool MicroSD::_measure_free() {
+  _freeBytes = -1;
+  uint32_t clusterBytes = uint32_t(SD.sectorsPerCluster()) * 512UL;
+  SdFile root;
+  if (!clusterBytes || !root.open("/", O_READ)) return false;
+  uint64_t used = 0;
+  bool ok = _add_used(root, clusterBytes, used, 0);
+  root.close();
+  if (!ok) return false;         // a half-read card must not look emptier or fuller than it is
+  uint64_t total = uint64_t(SD.clusterCount()) * clusterBytes;
+  _freeBytes = used < total ? int64_t(total - used) : 0;
+  return true;
+}
+
 float MicroSD::getFreeMB() {
   if (!cardPresent) return 0.0f;
+  if (_freeBytes < 0 && !_measure_free()) return -1.0f;
+  return _freeBytes / (1024.0f * 1024.0f);
+}
 
-  // Total capacity in bytes
-  uint64_t totalBytes = SD.card()->sectorCount() * 512ULL;
-
-  // Sum sizes of all files in root directory
-  uint64_t usedBytes = 0;
-  SdFile root;
-  if (root.open("/", O_READ)) {
-    do {
-      if (root.isFile()) {
-        usedBytes += root.fileSize();
-      }
-    } while (root.openNext(&root, O_READ));
-    root.close();
+// The date of data_<YYYYMMDD>.csv or status_<YYYYMMDD>.csv as a number, or 0
+// for any other name. From the name, because files written here have no usable
+// modification date.
+static uint32_t log_file_date(const char* name) {
+  const char* p = !strncmp(name, "data_", 5)   ? name + 5
+                : !strncmp(name, "status_", 7) ? name + 7 : nullptr;
+  if (!p) return 0;
+  uint32_t date = 0;
+  for (uint8_t i = 0; i < 8; i++, p++) {
+    if (*p < '0' || *p > '9') return 0;
+    date = date * 10 + (*p - '0');
   }
+  return strcmp(p, ".csv") ? 0 : date;
+}
 
-  // Compute free bytes
-  uint64_t freeBytes = (usedBytes < totalBytes) ? (totalBytes - usedBytes) : 0;
-  return freeBytes / (1024.0f * 1024.0f);
+// Delete the oldest logs until `needed` bytes are free, or no log from before
+// `today` is left.
+void MicroSD::_make_room(uint64_t needed, uint32_t today) {
+  if (_freeBytes < 0 && !_measure_free()) return;   // unknown is not full
+  while (uint64_t(_freeBytes) < needed) {
+    char name[32], oldest[32];
+    uint32_t oldestDate = today;
+    SdFile root, entry;
+    if (!root.open("/", O_READ)) return;
+    while (entry.openNext(&root, O_READ)) {
+      // Ours always fit; a longer name is cut or empty, and so never matches.
+      if (!entry.isDir() && entry.getName(name, sizeof(name))) {
+        uint32_t date = log_file_date(name);
+        if (date && date < oldestDate) {
+          oldestDate = date;
+          strcpy(oldest, name);
+        }
+      }
+      entry.close();
+      yield();
+    }
+    root.close();
+    if (oldestDate == today) return;                // nothing left that may go
+    if (!SD.remove(oldest)) return;
+    Serial.print(F("SD card nearly full - deleted the oldest log: "));
+    Serial.println(oldest);
+    if (!_measure_free()) return;
+  }
 }
 
 String MicroSD::make_str(uint8_t count, float first, ...) {
@@ -85,41 +144,16 @@ uint16_t MicroSD::write_data(const char* filename,
   uint32_t entriesPerDay = 86400UL / (logFreq_s ? logFreq_s : 60UL);
   uint64_t requiredBytes = uint64_t(entrySize) * entriesPerDay;
 
-  // Ensure enough free space by deleting oldest files
-  uint64_t freeBytes = uint64_t((getFreeMB()-10) * 1024.0f * 1024.0f);
-  while (freeBytes < requiredBytes) {
-    SdFile root;
-    String oldestName;
-    uint16_t oldestDate = 0xFFFF;
-    uint16_t oldestTime = 0xFFFF;
-    if (!root.open("/", O_READ)) break;
-    char nameBuf[64];
-    do {
-      if (root.isFile()) {
-        uint16_t fdate, ftime;
-        if (root.getModifyDateTime(&fdate, &ftime)) {
-          if (fdate < oldestDate || (fdate == oldestDate && ftime < oldestTime)) {
-            // get filename into buffer
-            root.getName(nameBuf, sizeof(nameBuf));
-            // Logs only: the calibration copy must never make room for data.
-            if (!String(nameBuf).endsWith(".csv")) continue;
-            oldestName = String(nameBuf);
-            oldestDate = fdate;
-            oldestTime = ftime;
-          }
-        }
-      }
-    } while (root.openNext(&root, O_READ));
-    root.close();
-    if (oldestName.length() == 0) break;
-    Serial.print("Oldest file:"); Serial.println(oldestName);
-    SD.remove(oldestName.c_str());
-    freeBytes = uint64_t(getFreeMB() * 1024.0f * 1024.0f);
-  }
+  // Make room, for the daily logs only. A new file takes space of its own, so
+  // that is also the moment to measure again.
+  bool isNew = !SD.exists(filename);
+  if (isNew) _freeBytes = -1;
+  uint32_t today = log_file_date(filename);
+  if (today) _make_room(requiredBytes + SD_RESERVE_BYTES, today);
 
   // If file does not exist, create and write header
   String header_out_str = String(header_str) + "CRC16";
-  if (!SD.exists(filename)) {
+  if (isNew) {
     dataFile.open(filename, O_CREAT | O_WRITE);
     if (dataFile) {
       if(!dataFile.println(header_out_str)) {
@@ -160,6 +194,10 @@ uint16_t MicroSD::write_data(const char* filename,
       status |= WRITE_CLOSE_ERR;
       _closeFailCount++;
     }
+    if (_freeBytes > 0) {
+      _freeBytes -= out_str.length() + 2;
+      if (_freeBytes < 0) _freeBytes = 0;
+    }
   } else {
     status |= WRITE_APPEND_OPEN_ERR;
     _appendOpenFailCount++;
@@ -176,6 +214,7 @@ uint32_t MicroSD::closeFailCount() const { return _closeFailCount; }
 
 bool MicroSD::delete_file(const char* filename) {
   if (!cardPresent) return false;
+  _freeBytes = -1;
   return SD.remove(filename);
 }
 

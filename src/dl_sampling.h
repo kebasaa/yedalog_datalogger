@@ -412,9 +412,10 @@ void processDataBuffered(void){
                                         MEASUREMENT_INTERVAL);
   DL_SAMPLE_HEAP_MARK("wrote");
   last_data_write_status = write_status;
-  // Refresh the card figures the status page reports. getFreeMB() walks every
-  // file in the root directory over SPI, so it is done here, once per sample,
-  // rather than from an HTTP handler where it would block the request.
+  // Refresh the card figures the status page reports. getFreeMB() may walk every
+  // file on the card over SPI (at start-up and when a new file was started), so
+  // it is done here rather than from an HTTP handler, where it would block the
+  // request.
   if (write_status == MicroSD::WRITE_OK) {
     dl_sd_cap_mb  = sd.getCapacityMB();
     dl_sd_free_mb = sd.getFreeMB();

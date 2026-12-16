@@ -48,6 +48,19 @@ Measured with 140 `calput` commands: all answered, the slowest after 22 ms.
 `calinfo` now gives the real MAC address on ESP32 while the hotspot is on, not
 zeros. YedaCalibrator needs it to warn about another logger's backup.
 
+### The oldest logs really are deleted when the SD card is full
+
+This never worked: the search for the oldest file found none, and the free space
+shown was always the size of the card. Before writing a row, the logger now makes
+sure that a day of logging plus 10 MB fits, and otherwise deletes the oldest
+`data_<date>.csv` and `status_<date>.csv` files, one at a time.
+
+- The date in the name decides, because files on the card carry no usable date of
+  their own.
+- Only files from earlier days than the one being written can go. Calibration
+  logs, the calibration copy, `dbg.csv` and all other files are never deleted.
+- Free space now counts every file on the card, subfolders included.
+
 ### Two connection fixes
 
 - A reply's delayed close could cut off the next request. H4AsyncTCP never set a

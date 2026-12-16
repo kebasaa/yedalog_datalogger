@@ -427,7 +427,8 @@ which are also handy for scripted monitoring:
 The following sensors/components are implemented currently:
 - [Texas Instruments ADS1115](https://www.ti.com/product/ADS1115) analogue multiplexer
 - [Texas Instruments TCA9548](https://www.ti.com/product/TCA9548A) i<sup>2</sup>c multiplexer
-- MicroSD card data storage with circular storage buffer
+- MicroSD card data storage with circular storage buffer: when the card is full,
+  the oldest `data_` and `status_` files are deleted
 - Analogue battery charge reading (voltage)
 - Environmental physics equations
 - [Sierra Wireless XA1110](https://source.sierrawireless.com/devices/positioning-modules/xa1110/) GPS module
