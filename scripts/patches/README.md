@@ -86,6 +86,14 @@ bearing: `has_legacy_patch()` in `scripts/patch_h4.py` keys on them to tell a
 patched tree apart from one carrying edits by the retired inline patcher. Keep
 them when re-deriving a patch.
 
+## Changes shared with smart_seat
+
+These came from the smart_seat project, which uses the same pinned versions:
+
+| Marker | Library | What it does |
+| --- | --- | --- |
+| `sleep_policy` | H4Plugins | `HAL_WIFI_startSTA()` no longer forces the radio awake at every station start, on ESP8266 and ESP32; `src/dl_power.h` chooses the sleep mode. |
+
 ## Upgrading from the retired inline patcher
 
 If the installer recognizes the old unmarked H4Plugins AP dashboard,

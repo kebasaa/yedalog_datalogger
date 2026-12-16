@@ -107,10 +107,31 @@ index a13b9e9..1f96013 100644
      sort(unsorted.begin(),unsorted.end());
      for(auto const& s:unsorted) { reply(CSTR(s)); }
 diff --git a/src/H4P_WiFi.cpp b/src/H4P_WiFi.cpp
-index 2a591ac..358bff8 100644
+index 2a591ac..33a0f7f 100644
 --- a/src/H4P_WiFi.cpp
 +++ b/src/H4P_WiFi.cpp
-@@ -207,8 +207,64 @@ void H4P_WiFi::_checkStatus()
+@@ -31,7 +31,9 @@ void H4P_WiFi::HAL_WIFI_setHost(const std::string& host){ WiFi.hostname(CSTR(hos
+ 
+ void H4P_WiFi::HAL_WIFI_startSTA(){
+     WiFi.mode(WIFI_STA); // poss lose?
+-	WiFi.setSleepMode(WIFI_NONE_SLEEP);
++	// H4HARDEN:sleep_policy The sketch chooses the Wi-Fi sleep mode (modem sleep
++	// while idle, awake while in use); forcing WIFI_NONE_SLEEP here on every
++	// station start kept the receiver on permanently and the chip hot.
+ 	WiFi.setAutoConnect(true);
+ 	WiFi.setAutoReconnect(true);
+     WiFi.begin(CSTR(h4p[ssidTag()]),CSTR(h4p[pskTag()]));
+@@ -80,7 +82,8 @@ void H4P_WiFi::HAL_WIFI_disconnect(){ WiFi.disconnect(false,false); }
+ void H4P_WiFi::HAL_WIFI_setHost(const std::string& host){ WiFi.setHostname(CSTR(host)); }
+ 
+ void H4P_WiFi::HAL_WIFI_startSTA(){
+-    WiFi.setSleep(false);
++    // H4HARDEN:sleep_policy As on the ESP8266 above: WiFi.setSleep(false) here
++    // overrode whatever sleep mode the sketch had chosen.
+ 	WiFi.setAutoReconnect(true);
+ #if ESP_ARDUINO_VERSION_MAJOR < 3
+     WiFi.setAutoConnect(true);
+@@ -207,8 +210,64 @@ void H4P_WiFi::_checkStatus()
  
  }
  #endif
@@ -175,7 +196,7 @@ index 2a591ac..358bff8 100644
      if(!_dns53){
          if(_cannotConnectSTA()) _startAP();
          else HAL_WIFI_startSTA();
-@@ -277,6 +333,13 @@ void H4P_WiFi::_gotIP(){
+@@ -277,6 +336,13 @@ void H4P_WiFi::_gotIP(){
          QLOG("Prevents fake gotIP event");
          return;
      }
@@ -189,7 +210,7 @@ index 2a591ac..358bff8 100644
  
      h4p[ipTag()]=WiFi.localIP().toString().c_str();
      h4p[ssidTag()]=CSTR(WiFi.SSID());
-@@ -377,8 +440,43 @@ void H4P_WiFi::_init(){
+@@ -377,8 +443,43 @@ void H4P_WiFi::_init(){
  
  void H4P_WiFi::_lostIP(){
      h4.cancelSingleton(H4P_TRID_HOTA);
@@ -234,7 +255,7 @@ index 2a591ac..358bff8 100644
      if (_connected) {
          _connected = false;
  #if H4P_BLE_AVAILABLE
-@@ -395,13 +493,130 @@ uint32_t H4P_WiFi::_msg(std::vector<std::string> vs){
+@@ -395,13 +496,130 @@ uint32_t H4P_WiFi::_msg(std::vector<std::string> vs){
  }
  
  void H4P_WiFi::_rest(H4AW_HTTPHandler* handler){
@@ -366,7 +387,7 @@ index 2a591ac..358bff8 100644
  	},nullptr,H4P_TRID_REST);
  }
  
-@@ -410,16 +625,78 @@ std::string H4P_WiFi::_execute(const std::string &msg)
+@@ -410,16 +628,78 @@ std::string H4P_WiFi::_execute(const std::string &msg)
      std::string err="";
      uint32_t res=h4puncheckedcall<H4P_SerialCmd>(cmdTag())->_simulatePayload(msg,wifiTag());
      err=h4pGetErrorMessage(res);
@@ -448,7 +469,7 @@ index 2a591ac..358bff8 100644
  	return j;
  }
  
-@@ -468,8 +745,109 @@ void H4P_WiFi::_signalBad(){
+@@ -468,8 +748,109 @@ void H4P_WiFi::_signalBad(){
  
  void H4P_WiFi::_startWebserver(){
  	reset();
@@ -559,7 +580,7 @@ index 2a591ac..358bff8 100644
      _ws=new H4AW_HTTPHandlerWS("/ws");
      _ws->onOpen([this](H4AW_WebsocketClient* skt){
          h4.queueFunction([skt, this]{ 
-@@ -522,16 +900,37 @@ void H4P_WiFi::_startWebserver(){
+@@ -522,16 +903,37 @@ void H4P_WiFi::_startWebserver(){
      _ws->onTextMessage([this](H4AW_WebsocketClient* skt,const std::string& msg)
      {
          XLOG("onTextMessage %s", msg.c_str());
@@ -598,7 +619,7 @@ index 2a591ac..358bff8 100644
  
  	on("/rest",HTTP_GET,[this](H4AW_HTTPHandler* handler){ _rest(handler); });
  
-@@ -582,7 +981,10 @@ void H4P_WiFi::change(std::string ssid,std::string psk){ // add device / name?
+@@ -582,7 +984,10 @@ void H4P_WiFi::change(std::string ssid,std::string psk){ // add device / name?
      h4p[pskTag()]=psk;
      h4p[ssidTag()]=ssid;
      _restart();

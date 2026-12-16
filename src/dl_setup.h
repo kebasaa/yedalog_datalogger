@@ -159,6 +159,9 @@ void h4setup(){
   h4p.addCmd("calput", 0, 0, cal_put_cmd);
   // Start the clock by hand so the logger can record before it has a GPS fix.
   h4p.addCmd("settime", 0, 0, settime_cmd);
+  // Radio state and how much of the time the CPU rests (dl_power.h).
+  h4p.addCmd("power", 0, 0, power_cmd);
+  dl_power_begin();
 #if DL_BOARD_COSIME
   h4p.addCmd("setwake", 0, 0, setwake_cmd);
   h4p.addCmd("poweroff", 0, 0, poweroff_cmd);

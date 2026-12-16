@@ -99,6 +99,7 @@ including the built-in H4 ones described at the end of this section.
 | `cal_select` | 2–3 | no | Chooses which quantity and sensor the dashboard's live reading follows |
 | `calinfo`, `caljson`, `calstat` | none | no | Machine-readable replies for programs (see [below](#machine-readable-replies)) |
 | `calput` | 2 | yes | Writes one stored calibration point by name, for restoring a backup |
+| `power` | none | no | Shows whether the WiFi radio is off, awake or sleeping, and how much of the last 10 s the CPU was idle |
 
 ### Calibration sessions
 

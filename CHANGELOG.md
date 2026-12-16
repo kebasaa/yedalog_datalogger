@@ -2,6 +2,21 @@
 
 ## 0.5
 
+### The CPU and the radio rest when there is nothing to do
+
+H4's `loop()` never waits, so the CPU ran at 100 % between samples. It now idles
+until the next H4 task is due, for at most 5 ms at a time (`src/dl_power.h`,
+`-DH4_USERLOOP=1`). It does not wait while a web client is connected or serial
+input is pending: H4 reads one serial byte per loop pass, so waiting there would
+have slowed the console to about 200 characters a second.
+
+When the logger is joined to a network, the radio now sleeps between the access
+point's beacons once nobody has been connected for 30 s. H4Plugins used to force
+it awake at every station start. In hotspot mode the radio has to keep listening,
+so only the CPU part applies there.
+
+The new `power` command shows the radio state and the CPU's idle share.
+
 ### Calibration values moved out of H4's globals into a checksummed file
 
 Calibration used to live in H4's persistent-globals map, at roughly 120 bytes an
