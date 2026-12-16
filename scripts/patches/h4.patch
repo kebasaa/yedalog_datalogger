@@ -1,5 +1,5 @@
 diff --git a/src/H4.cpp b/src/H4.cpp
-index 686113a..ec01836 100644
+index 686113a..cab6de5 100644
 --- a/src/H4.cpp
 +++ b/src/H4.cpp
 @@ -12,6 +12,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
@@ -10,7 +10,15 @@ index 686113a..ec01836 100644
  
  #ifdef ARDUINO_ARCH_ESP32
  	portMUX_TYPE h4_mutex = portMUX_INITIALIZER_UNLOCKED;
-@@ -246,8 +247,59 @@ void task::createPartial(void* d,size_t l){
+@@ -183,6 +184,7 @@ void task::_chain(){ if(chain) h4.add(chain,0,0,H4Countdown(1),nullptr,uid); } /
+ void task::cancelSingleton(uint32_t s){ if(h4.singles.count(s)) h4.singles[s]->endK(); }
+ 
+ uint32_t task::cleardown(uint32_t pass){
++	h4._reorder(); // H4HARDEN:cancel_keeps_order every caller has just changed "at"
+ 	if(singleton){
+ 		uint32_t id=uid%100;
+ 		h4.singles.erase(id);
+@@ -246,8 +248,59 @@ void task::createPartial(void* d,size_t l){
  //
  //      H4
  //
@@ -71,11 +79,43 @@ index 686113a..ec01836 100644
  #if H4_HOOK_TASKS
  	H4::taskHook(t,1);
  #endif
+@@ -273,6 +326,23 @@ bool 	 H4::endC(task* t,H4_FN_TIF f){ return gpFramed(t,[=]{ return t->endC(f);
+ 
+ task* 	 H4::endK(task* t){ return reinterpret_cast<task*>(gpFramed(t,[=]{ return t->endK(); })); }
+ 
++// H4HARDEN:cancel_keeps_order Cancelling a task, or finishing it early, sets its
++// due time to 0 so that the next pass removes it. But the queue is a heap, and it
++// was not put back in order: the task kept its old place, below tasks that are due
++// later. A new task sorted in underneath it then could not rise past that 0, and
++// waited, although due, until the tasks above had run.
++//
++// Measured on an ESP32-S3: serial commands that re-arm a 30-minute timer were
++// handled up to 1.8 s late, about one in six of them. Anything else queued at such
++// a moment - network events, button presses, samples - was held up the same way.
++void H4::_reorder(){
++	HAL_disableInterrupts();
++	std::make_heap(c.begin(),c.end(),[](const task* a,const task* b){
++		return (a->at > b->at) || (a->at == b->at && a->id > b->id); // as task::operator()
++	});
++	HAL_enableInterrupts();
++}
++
+ void H4::qt(task* t){
+ 	HAL_disableInterrupts();
+ 	push(t);
 diff --git a/src/H4.h b/src/H4.h
-index f8ed52e..a777320 100644
+index f8ed52e..a705e0f 100644
 --- a/src/H4.h
 +++ b/src/H4.h
-@@ -313,6 +313,13 @@ static void h4Chunker(T &x,std::function<void(typename T::iterator)> fn,uint32_t
+@@ -246,6 +246,7 @@ class H4: public std::priority_queue<task*, std::vector<task*>, task>{ // H4P 35
+                 task*  			endK(task* t);
+                 void  			qt(task* t);
+                 void  			reserve(size_t n){ c.reserve(n); }
++                void  			_reorder(); // H4HARDEN:cancel_keeps_order
+                 H4_FN_TASK      taskEvent=[](task*,uint32_t){};
+ //
+ #if H4_HOOK_TASKS
+@@ -313,6 +314,13 @@ static void h4Chunker(T &x,std::function<void(typename T::iterator)> fn,uint32_t
              },
          final,
          H4_CHUNKER_ID);

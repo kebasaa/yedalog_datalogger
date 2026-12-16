@@ -993,6 +993,25 @@ static void dl_send_cal_json(H4AW_HTTPHandler* h){
 //  point at full precision: a serial cable has no heap budget to protect.
 // ---------------------------------------------------------------------------
 
+#if defined(ARDUINO_ARCH_ESP32)
+#include <esp_mac.h>
+#endif
+
+// The address of the station interface, which identifies this logger. Asked of the
+// chip on the ESP32: there WiFi.macAddress() gives all zeros while only the
+// hotspot is running, and the calibrator could not tell two loggers apart.
+static String dl_station_mac(){
+#if defined(ARDUINO_ARCH_ESP32)
+  uint8_t m[6] = {0};
+  esp_read_mac(m, ESP_MAC_WIFI_STA);
+  char b[18];
+  snprintf(b, sizeof(b), "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
+  return String(b);
+#else
+  return WiFi.macAddress();
+#endif
+}
+
 // calinfo - who this logger is and what its clock says.
 uint32_t calinfo_cmd(std::vector<std::string> vs) {
   (void)vs;
@@ -1006,7 +1025,7 @@ uint32_t calinfo_cmd(std::vector<std::string> vs) {
 #else
   j.str("board", "esp32");
 #endif
-  j.str("mac", WiFi.macAddress().c_str());
+  j.str("mac", dl_station_mac().c_str());
   dl_at_utc(j);
   j.str("clock", boot_time_source_buf);
   j.end();

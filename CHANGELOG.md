@@ -28,6 +28,26 @@ the card. A valid internal file always wins, so `cal_reset` stays in effect.
 
 Other settings (logging interval, sleep, network) are still erased by `uploadfs`.
 
+### Commands answered at once, and replies that arrive
+
+On the COSIME board, about half of all short replies over USB were incomplete or
+late, so restoring a calibration with YedaCalibrator could not be relied on. There
+were two causes:
+
+- **USB console:** the ESP32 core's driver lost characters when one CPU core told
+  the USB hardware to send while the other was still filling its buffer, and
+  sometimes left a reply waiting until something else was printed. The build now
+  compiles a corrected copy of the driver (`scripts/patch_hwcdc.py`).
+- **H4, all boards:** cancelling a timer left H4's task queue out of order. Tasks
+  added after that could wait although they were due; commands were handled up to
+  1.8 s late. The queue is now put back in order (`cancel_keeps_order` in
+  `h4.patch`). Network events, button presses and samples use the same queue.
+
+Measured with 140 `calput` commands: all answered, the slowest after 22 ms.
+
+`calinfo` now gives the real MAC address on ESP32 while the hotspot is on, not
+zeros. YedaCalibrator needs it to warn about another logger's backup.
+
 ### Two connection fixes
 
 - A reply's delayed close could cut off the next request. H4AsyncTCP never set a

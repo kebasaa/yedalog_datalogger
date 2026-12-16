@@ -96,6 +96,18 @@ These came from the smart_seat project, which uses the same pinned versions:
 | `server_creat_time` | H4AsyncTCP | Accepted connections get a `_creatTime` too (it stayed 0), so the delayed close after a reply can no longer close a newer connection at the same address. |
 | `ap_fallback_ms` | H4Plugins | One hotspot-fallback timer per outage, not one per failed join. The delay is `H4P_AP_FALLBACK_MS`, 30 s unless set. |
 
+## Task order after a cancel
+
+`cancel_keeps_order` (H4): `endK()` and `endF()` set a queued task's due time to 0
+without putting the queue, a heap, back in order. Tasks added afterwards could get
+stuck below the cancelled one. smart_seat uses the same H4 and has the same bug.
+
+## The USB console driver is fixed elsewhere
+
+`scripts/patch_hwcdc.py` corrects the ESP32 core's `HWCDC.cpp`. That file belongs to
+the framework, which all PlatformIO projects on a computer share, so the script
+compiles a corrected copy and leaves the original alone.
+
 ## Upgrading from the retired inline patcher
 
 If the installer recognizes the old unmarked H4Plugins AP dashboard,
