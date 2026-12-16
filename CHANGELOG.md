@@ -17,6 +17,17 @@ so only the CPU part applies there.
 
 The new `power` command shows the radio state and the CPU's idle share.
 
+### Calibration survives a filesystem upload
+
+`uploadfs` replaces the internal filesystem, and the calibration with it. A copy
+is now kept on the SD card, in `cal_backup_<ID>.dat`, where `<ID>` is the end of
+the logger's MAC address, so a card from another logger is never used. It is
+written after every save or reset, and at start-up if the card has no current
+copy. If the internal file is missing or damaged at start-up, it is restored from
+the card. A valid internal file always wins, so `cal_reset` stays in effect.
+
+Other settings (logging interval, sleep, network) are still erased by `uploadfs`.
+
 ### Two connection fixes
 
 - A reply's delayed close could cut off the next request. H4AsyncTCP never set a

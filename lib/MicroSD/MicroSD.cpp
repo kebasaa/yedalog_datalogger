@@ -99,11 +99,13 @@ uint16_t MicroSD::write_data(const char* filename,
         uint16_t fdate, ftime;
         if (root.getModifyDateTime(&fdate, &ftime)) {
           if (fdate < oldestDate || (fdate == oldestDate && ftime < oldestTime)) {
-            oldestDate = fdate;
-            oldestTime = ftime;
             // get filename into buffer
             root.getName(nameBuf, sizeof(nameBuf));
+            // Logs only: the calibration copy must never make room for data.
+            if (!String(nameBuf).endsWith(".csv")) continue;
             oldestName = String(nameBuf);
+            oldestDate = fdate;
+            oldestTime = ftime;
           }
         }
       }
@@ -189,6 +191,37 @@ bool MicroSD::dump_file(const char* filename, Print& out) {
   while ((n = f.read(buf, sizeof(buf))) > 0) out.write(buf, (size_t)n);
   f.close();
   return true;
+}
+
+bool MicroSD::write_file(const char* filename, const std::function<void(Print&)>& writer) {
+  if (!cardPresent && !init(_chipSelect, _spiSpeed)) return false;
+  SdFile f;
+  if (!f.open(filename, O_CREAT | O_WRITE | O_TRUNC)) return false;
+  writer(f);
+  bool ok = !f.getWriteError();
+  if (!f.sync()) ok = false;
+  if (!f.close()) ok = false;
+  return ok;
+}
+
+bool MicroSD::read_lines(const char* filename, const std::function<void(const char*)>& line) {
+  if (!cardPresent) return false;
+  SdFile f;
+  if (!f.open(filename, O_READ)) return false;
+  char buf[80];
+  int n;
+  while ((n = f.fgets(buf, sizeof(buf))) > 0) {
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+    line(buf);
+  }
+  f.close();
+  return n == 0;                 // 0 = end of file, negative = read error
+}
+
+bool MicroSD::replace_file(const char* from, const char* to) {
+  if (!cardPresent) return false;
+  if (SD.exists(to) && !SD.remove(to)) return false;
+  return SD.rename(from, to);
 }
 
 uint16_t MicroSD::crc16_ccitt_compute(const char* data, uint16_t init, uint16_t poly) {

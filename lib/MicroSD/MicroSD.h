@@ -8,6 +8,7 @@
 #include <SPI.h>
 #include <SdFat.h>
 #include <stdarg.h>
+#include <functional>
 
 class MicroSD {
 public:
@@ -74,6 +75,17 @@ public:
    * Returns false if the card is absent or the file will not open.
    */
   bool dump_file(const char* filename, Print& out);
+
+  /**
+   * Small whole files, e.g. the calibration copy. write_file() creates or
+   * overwrites one with whatever the writer prints; read_lines() hands over each
+   * line without its line ending; replace_file() moves one file over another.
+   * To update a file safely, write it under a second name, read that back, and
+   * only then replace the original. All return false on any failure.
+   */
+  bool write_file(const char* filename, const std::function<void(Print&)>& writer);
+  bool read_lines(const char* filename, const std::function<void(const char*)>& line);
+  bool replace_file(const char* from, const char* to);
 
 private:
   bool     cardPresent = false;  // true if init() succeeded

@@ -44,5 +44,6 @@ H4_USE_PLUGINS(PROJ_BAUD_RATE, H4_Q_CAPACITY, false) // Serial baud rate, Q size
 #include "dl_webui.h"     // calibration command handlers
 #include "dl_api.h"       // HTTP/JSON API + SPA file serving (defines dl_toast)
 #include "dl_sampling.h"  // processData / processDataBuffered sampling routine
+#include "dl_calbackup.h" // copy of the calibration on the SD card
 #include "dl_power.h"     // CPU and radio rest when idle: h4UserLoop(), power command
 #include "dl_setup.h"     // h4setup() — MUST be last

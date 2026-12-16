@@ -161,7 +161,6 @@ void h4setup(){
   h4p.addCmd("settime", 0, 0, settime_cmd);
   // Radio state and how much of the time the CPU rests (dl_power.h).
   h4p.addCmd("power", 0, 0, power_cmd);
-  dl_power_begin();
 #if DL_BOARD_COSIME
   h4p.addCmd("setwake", 0, 0, setwake_cmd);
   h4p.addCmd("poweroff", 0, 0, poweroff_cmd);
@@ -410,6 +409,7 @@ Serial.print(F("- MicroSD:                  "));
   // heap the access point needs. Also migrates anything an older firmware left
   // in the globals, once.
   cal.storage_begin(quantities, numSensors);
+  dl_calbk_begin();       // restores it from the SD card if it was wiped
 #endif
 
   // Initialise each sensor instance (type-major, one line per bus it sits on).
@@ -823,6 +823,10 @@ Serial.print(F("- MicroSD:                  "));
   // sensor is selected on the Calibration tab.
   h4.every(2000, [](){ dl_cal_live_update(); });
   #endif
+
+  // Here, not with the commands above: the seconds spent probing sensors and the
+  // GPS would otherwise count as a busy CPU.
+  dl_power_begin();
 
   // One scan after boot, so the WiFi tab is never empty on a fresh device.
   //

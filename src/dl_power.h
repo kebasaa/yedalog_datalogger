@@ -43,7 +43,7 @@ const uint32_t DL_POWER_WINDOW_US = 10000000UL;   // idle % is measured over thi
 static uint32_t dl_power_used_ms  = 0;   // millis() when a connection was last open
 static uint32_t dl_power_idle_us  = 0;   // spent waiting in the current window
 static uint32_t dl_power_win_us   = 0;   // micros() when the window started
-static uint8_t  dl_power_idle_pct = 0;   // over the last full window
+static int8_t   dl_power_idle_pct = -1;  // over the last full window, -1 before the first
 
 static bool dl_power_radio_asleep(){
   if(WiFi.getMode() != WIFI_STA) return false;
@@ -103,7 +103,7 @@ void dl_power_begin(){
     uint32_t span = micros() - dl_power_win_us;
     if(span < DL_POWER_WINDOW_US) return;
     uint32_t pct = dl_power_idle_us / (span / 100);
-    dl_power_idle_pct = pct > 100 ? 100 : (uint8_t)pct;
+    dl_power_idle_pct = pct > 100 ? 100 : (int8_t)pct;
     dl_power_idle_us  = 0;
     dl_power_win_us   = micros();
   });
@@ -118,8 +118,10 @@ uint32_t power_cmd(std::vector<std::string> vs){
                     : dl_power_radio_asleep()  ? "sleeping between beacons"
                                                : "awake";
   char b[96];
-  snprintf_P(b, sizeof(b), PSTR("WiFi radio %s, CPU idle %u%% of the last 10 s"),
-             radio, (unsigned)dl_power_idle_pct);
+  if(dl_power_idle_pct < 0)
+    snprintf_P(b, sizeof(b), PSTR("WiFi radio %s, CPU idle share not measured yet"), radio);
+  else
+    snprintf_P(b, sizeof(b), PSTR("WiFi radio %s, CPU idle %d%% of the last 10 s"), radio, (int)dl_power_idle_pct);
   dl_notify("%s", b);
   return H4_CMD_OK;
 }

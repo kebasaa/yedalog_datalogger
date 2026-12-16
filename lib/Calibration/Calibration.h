@@ -10,6 +10,7 @@
 #include <vector>
 #include <string>
 #include <map>
+#include <functional>
 
 #include "config.h"
 
@@ -61,6 +62,21 @@ class Cal {
     // the WiFi access point running. The array is 240 bytes and does not grow
     // with how much has been calibrated. See the .cpp for the file format.
     void  storage_begin(const std::vector<String>& quantities, int numSensors);
+
+    // A second copy somewhere else. This class knows nothing about SD cards:
+    // src/dl_calbackup.h supplies the reading and writing, in the same format as
+    // the internal file, checksum included.
+    //
+    // A LineSource calls back once per line and returns false if it could not
+    // read. has_saved_values() is false when the internal file was missing or
+    // damaged at boot - a file that is valid but empty (after cal_reset) counts
+    // as saved, so a deliberate reset is not undone from the copy.
+    typedef std::function<bool(const std::function<void(const char*)>&)> LineSource;
+    bool  has_saved_values(void) const { return _has_saved; }
+    void  write_values(Print& out) const { _emit(&out); }
+    bool  matches(const LineSource& source) const;   // intact, and the same values
+    bool  restore(const LineSource& source);         // load it and save it internally
+    void  on_saved(std::function<void()> fn) { _on_saved = fn; }
 
     // Functions
     void  show_all_calibrations(std::vector<String> quantities, int numSensors);
@@ -123,8 +139,13 @@ class Cal {
     bool  _slot_name(size_t idx, std::string& out) const;
 
     bool  _load_file(const char* path);
+    bool  _read_values(const LineSource& source, const char* what);
+    uint16_t _emit(Print* out) const;    // out may be null: checksum only
     bool  _write_file(const char* path);
+    bool  _persist_internal();
     void  _persist_values();
+    bool  _has_saved = false;
+    std::function<void()> _on_saved;
     size_t _migrate_from_globals();
 
     // Functions

@@ -40,7 +40,8 @@ within a few seconds.
 app talks to (`calinfo`, `caljson`, `calstat`). With older firmware the app
 connects but reports *No answer from a logger* after a few seconds. Flash it with
 `pio run -e esp32s3-devkitc -t upload`. That keeps the stored calibration; only
-`-t uploadfs` erases it (see [Back up and restore](#back-up-and-restore)).
+`-t uploadfs` erases it from the logger (see
+[Back up and restore](#back-up-and-restore)).
 
 ## Build it
 
@@ -95,7 +96,10 @@ the same zip as a downloadable workflow artifact.
 ## Back up and restore
 
 Flashing the logger's filesystem (`pio run -t uploadfs`, needed after changing
-the web page) **erases its stored calibration**. Before you do it:
+the web page) **erases the calibration stored inside it**. Current firmware keeps
+a copy on the SD card and restores it at the next start. With older firmware, or
+no SD card in the logger, back up first. A backup is also how you move a
+calibration to another logger:
 
 1. **Back up coefficients** saves every stored calibration point to
    `calbackup_<device>_<MAC>_<time>.json` in the chosen folder, and adds a

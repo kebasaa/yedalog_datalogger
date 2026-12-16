@@ -151,44 +151,61 @@ bool Cal::_slot_name(size_t idx, std::string& out) const {
   return true;
 }
 
+// Checks a file's checksum line by line, without holding the file in memory.
+struct CalChecksum {
+  uint16_t crc = 0xFFFF;
+  bool     seen = false;          // the crc= line was reached
+  bool     ok   = false;
+  // True for a line of content, false for the checksum line and anything after.
+  bool feed(const char* line){
+    if(seen || !line[0]){ return false; }
+    if(strncmp(line, "crc=", 4) == 0){
+      // Everything before this line is what the checksum covers.
+      seen = true;
+      ok   = ((uint16_t)strtoul(line + 4, nullptr, 16) == crc);
+      return false;
+    }
+    // Feed the line to the checksum exactly as it was written, newline included.
+    crc = cal_crc16(crc, line, strlen(line));
+    crc = cal_crc16(crc, "\n", 1);
+    return true;
+  }
+};
+
 bool Cal::_load_file(const char* path){
   fs::File f = CAL_FS.open(path, "r");
   if(!f){ return false; }
+  bool ok = _read_values([&f](const std::function<void(const char*)>& line){
+    while(f.available()){
+      String raw = f.readStringUntil('\n');
+      raw.trim();
+      line(raw.c_str());
+    }
+    return true;
+  }, path);
+  f.close();
+  return ok;
+}
 
-  float    staged[CAL_SLOTS];
+bool Cal::_read_values(const LineSource& source, const char* what){
+  float staged[CAL_SLOTS];
   for(size_t i = 0; i < CAL_SLOTS; i++){ staged[i] = float(NAN); }
 
-  uint16_t crc = 0xFFFF;
-  bool     saw_crc = false;
-  bool     crc_ok  = false;
-
-  while(f.available()){
-    String raw = f.readStringUntil('\n');
-    raw.trim();
-    if(raw.length() == 0){ continue; }
-    std::string line = std::string(raw.c_str());
-
-    if(line.compare(0, 4, "crc=") == 0){
-      // Everything before this line is what the checksum covers.
-      saw_crc = true;
-      crc_ok  = ((uint16_t)strtoul(line.substr(4).c_str(), nullptr, 16) == crc);
-      break;
-    }
-    // Feed the line to the checksum exactly as it was written, newline included.
-    crc = cal_crc16(crc, line.c_str(), line.size());
-    crc = cal_crc16(crc, "\n", 1);
-
+  CalChecksum sum;
+  bool read = source([&](const char* text){
+    if(!sum.feed(text)){ return; }
+    std::string line = std::string(text);
     size_t eq = line.find('=');
-    if(eq == std::string::npos){ continue; }
+    if(eq == std::string::npos){ return; }
     int idx = _slot(line.substr(0, eq));
-    if(idx < 0){ continue; }                       // not a name this build knows
+    if(idx < 0){ return; }                         // not a name this build knows
     staged[idx] = decode_cal_value(line.substr(eq + 1));
-  }
-  f.close();
+  });
+  if(!read){ return false; }
 
-  if(!saw_crc || !crc_ok){
-    Serial.print(F("Calibration: ")); Serial.print(path);
-    Serial.println(saw_crc ? F(" failed its checksum") : F(" has no checksum"));
+  if(!sum.ok){
+    Serial.print(F("Calibration: ")); Serial.print(what);
+    Serial.println(sum.seen ? F(" failed its checksum") : F(" has no checksum"));
     return false;
   }
   // Only now does anything reach the live array, so a rejected file cannot leave
@@ -197,9 +214,7 @@ bool Cal::_load_file(const char* path){
   return true;
 }
 
-bool Cal::_write_file(const char* path){
-  fs::File f = CAL_FS.open(path, "w");
-  if(!f){ return false; }
+uint16_t Cal::_emit(Print* out) const {
   uint16_t crc = 0xFFFF;
   for(size_t i = 0; i < CAL_SLOTS; i++){
     if(std::isnan(_values[i])){ continue; }        // absent == not calibrated
@@ -208,23 +223,47 @@ bool Cal::_write_file(const char* path){
     std::string line = name + "=" + encode_cal_value(_values[i]);
     crc = cal_crc16(crc, line.c_str(), line.size());
     crc = cal_crc16(crc, "\n", 1);
-    f.print(line.c_str()); f.print("\n");
+    if(out){ out->print(line.c_str()); out->print("\n"); }
   }
-  char tail[16];
-  snprintf(tail, sizeof(tail), "crc=%04X\n", crc);
-  f.print(tail);
+  if(out){
+    char tail[16];
+    snprintf(tail, sizeof(tail), "crc=%04X\n", crc);
+    out->print(tail);
+  }
+  return crc;
+}
+
+bool Cal::_write_file(const char* path){
+  fs::File f = CAL_FS.open(path, "w");
+  if(!f){ return false; }
+  _emit(&f);
   f.close();
+  return true;
+}
+
+bool Cal::matches(const LineSource& source) const {
+  CalChecksum sum;
+  if(!_storage_ready || !source([&sum](const char* line){ sum.feed(line); })){ return false; }
+  return sum.ok && sum.crc == _emit(nullptr);
+}
+
+bool Cal::restore(const LineSource& source){
+  if(!_storage_ready || !_read_values(source, "the copy")){ return false; }
+  _persist_values();
+  _has_saved = true;
   return true;
 }
 
 // Write staged, never in place: a power cut during the write must leave either
 // the previous values or the new ones, never half of each. The new file is
 // written, read back and checksum-verified, and only then replaces the old one.
-void Cal::_persist_values(){
-  if(!_storage_ready){ return; }
+// noinline: its snapshot must be off the stack again before the second copy is
+// written, which needs the SD library's share of a 4 KB stack on the ESP8266.
+__attribute__((noinline)) bool Cal::_persist_internal(){
+  if(!_storage_ready){ return false; }
   if(!_write_file(CAL_FILE_NEW)){
     Serial.println(F("Calibration: could not write " CAL_FILE_NEW));
-    return;
+    return false;
   }
   // Verify what actually landed on flash, not what we believe we wrote.
   float snapshot[CAL_SLOTS];
@@ -232,12 +271,19 @@ void Cal::_persist_values(){
   if(!_load_file(CAL_FILE_NEW)){
     for(size_t i = 0; i < CAL_SLOTS; i++){ _values[i] = snapshot[i]; }
     Serial.println(F("Calibration: " CAL_FILE_NEW " did not verify, keeping the old file"));
-    return;
+    return false;
   }
   CAL_FS.remove(CAL_FILE);
   if(!CAL_FS.rename(CAL_FILE_NEW, CAL_FILE)){
     Serial.println(F("Calibration: could not rename " CAL_FILE_NEW));
   }
+  return true;                   // even unrenamed, /cal.new is read at boot
+}
+
+void Cal::_persist_values(){
+  if(!_persist_internal()){ return; }
+  _has_saved = true;
+  if(_on_saved){ _on_saved(); }
 }
 
 // Pull values written by an older firmware out of H4's globals, then delete them
@@ -271,7 +317,7 @@ void Cal::storage_begin(const std::vector<String>& quantities, int numSensors){
 
   // /cal.dat first; /cal.new is what survives a power cut between writing the
   // replacement and renaming it into place.
-  if(_load_file(CAL_FILE)){ return; }
+  if(_load_file(CAL_FILE)){ _has_saved = true; return; }
   if(_load_file(CAL_FILE_NEW)){
     Serial.println(F("Calibration: recovered from " CAL_FILE_NEW " after an interrupted write"));
     _persist_values();

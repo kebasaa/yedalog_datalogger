@@ -125,6 +125,13 @@ minutes set by `CALIBRATION_TIMEOUT_MINUTES` in `src/main.cpp` (30 by default,
 open session are used immediately for the logged data and are visible to
 `show_cal`, but a power cut before `cal_stop` loses them.
 
+The stored calibration is also copied to the SD card, as `cal_backup_<ID>.dat`
+(`<ID>` is the end of the logger's MAC address). If the internal copy is missing
+or damaged at start-up, for example after `uploadfs`, the logger restores it from
+the card. Each logger only reads its own file. When you change cards, the new one
+gets a copy at the next start; copying the file over by hand, under the same name
+and not in a folder, works too.
+
 The session is shared with the dashboard, because they are the same thing: the
 Calibration tab's buttons issue `cal_start`/`cal_stop`/`cal_discard`, so a
 session begun over serial is visible in the browser and vice versa.
