@@ -25,7 +25,7 @@ index 7480ddd..c2904c1 100644
          }
          auto c=srv->_instantiateRequest(p); // Needs to set callbacks now; to catch the request in our callback. 
 diff --git a/src/H4AsyncTCP.cpp b/src/H4AsyncTCP.cpp
-index 09dbab1..0a09604 100644
+index 09dbab1..09ddf90 100644
 --- a/src/H4AsyncTCP.cpp
 +++ b/src/H4AsyncTCP.cpp
 @@ -220,12 +220,17 @@ void H4AsyncClient::checkPCBs(std::string context, int cxt, bool forceprint) {
@@ -115,7 +115,20 @@ index 09dbab1..0a09604 100644
          if(cpydata){
              pbuf_copy_partial(p,cpydata,p->tot_len,0); // instead of direct memcpy that only considers the first pbuf of the possible pbufs chain.
              auto cpyflags=p->flags;
-@@ -659,7 +701,9 @@ void H4AsyncClient::_clearDanglingInput() {
+@@ -618,6 +660,12 @@ H4AsyncClient::H4AsyncClient(struct altcp_pcb *newpcb) : pcb(newpcb)
+         _isSecure=pcb->inner_conn != NULL;
+ #endif    
+         _lastSeen=millis();
++        // H4HARDEN:server_creat_time Only outgoing connections got a _creatTime,
++        // so it was 0 on every accepted one. Code that keeps a pointer for later
++        // (the delayed close after a reply) compares it to tell a connection from
++        // a newer one the allocator put at the same address; 0 == 0 always
++        // matched, and the newer connection was closed without an answer.
++        _creatTime=_lastSeen;
+     }
+     else {
+         // A client.
+@@ -659,7 +707,9 @@ void H4AsyncClient::_clearDanglingInput() {
  void  H4AsyncClient::_parseURL(const std::string& url){
      if(url.find("http",0)) _parseURL(std::string("http://")+url);
      else {
@@ -125,7 +138,7 @@ index 09dbab1..0a09604 100644
          _URL = {};
          _URL.secure=url.find("https",0)==std::string::npos ? false:true;
          H4AT_PRINT4("SECURE = %d  %s\n",_URL.secure,_URL.secure ? "TRUE":"FALSE");
-@@ -725,8 +769,29 @@ void H4AsyncClient::_scavenge(){
+@@ -725,8 +775,29 @@ void H4AsyncClient::_scavenge(){
      if (!started)
      {
          H4AT_PRINT2("Starting the SCAVENGER\n");
@@ -156,7 +169,7 @@ index 09dbab1..0a09604 100644
              []
              { H4AsyncClient::__scavenge(); },
              nullptr,
-@@ -935,8 +1000,20 @@ size_t H4AsyncClient::_processTX(const uint8_t *data, size_t length, bool copy)
+@@ -935,8 +1006,20 @@ size_t H4AsyncClient::_processTX(const uint8_t *data, size_t length, bool copy)
              // lock.unlock();
              if (err) {
                  H4AT_PRINT1("ERR %d after write H=%u sb=%d Q=%d\n", err, _HAL_freeHeap(), altcp_sndbuf(pcb), altcp_sndqueuelen(pcb));
@@ -179,7 +192,7 @@ index 09dbab1..0a09604 100644
              }
              else {
                  sent+=chunk;
-@@ -1004,9 +1081,34 @@ void H4AsyncClient::TX(const uint8_t* data,size_t len,bool copy){
+@@ -1004,9 +1087,34 @@ void H4AsyncClient::TX(const uint8_t* data,size_t len,bool copy){
          lock.unlock();
          if (sent < len){
              H4AT_PRINT2("Incomplete TX left %d\n", len - sent);

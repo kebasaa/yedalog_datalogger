@@ -17,6 +17,14 @@ so only the CPU part applies there.
 
 The new `power` command shows the radio state and the CPU's idle share.
 
+### Two connection fixes
+
+- A reply's delayed close could cut off the next request. H4AsyncTCP never set a
+  creation time on accepted connections, so the check for "still the same
+  connection" always passed, even when a newer one had landed at the same address.
+- A lost network connection queued one 30-second hotspot-fallback timer per failed
+  join attempt, about 120 bytes of heap each. There is now one per outage.
+
 ### Calibration values moved out of H4's globals into a checksummed file
 
 Calibration used to live in H4's persistent-globals map, at roughly 120 bytes an

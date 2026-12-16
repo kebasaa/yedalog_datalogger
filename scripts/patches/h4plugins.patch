@@ -107,10 +107,24 @@ index a13b9e9..1f96013 100644
      sort(unsorted.begin(),unsorted.end());
      for(auto const& s:unsorted) { reply(CSTR(s)); }
 diff --git a/src/H4P_WiFi.cpp b/src/H4P_WiFi.cpp
-index 2a591ac..33a0f7f 100644
+index 2a591ac..53f9ae1 100644
 --- a/src/H4P_WiFi.cpp
 +++ b/src/H4P_WiFi.cpp
-@@ -31,7 +31,9 @@ void H4P_WiFi::HAL_WIFI_setHost(const std::string& host){ WiFi.hostname(CSTR(hos
+@@ -15,6 +15,13 @@ Contact Email: TBD
+ #include<H4P_PinMachine.h>
+ #include<H4P_Signaller.h>
+ #include<H4P_BLEServer.h>
++#if H4P_USE_WIFI_AP
++// H4HARDEN:ap_fallback_ms see _lostIP()
++#ifndef H4P_AP_FALLBACK_MS
++#define H4P_AP_FALLBACK_MS 30000
++#endif
++static H4_TIMER h4pApFallback=nullptr;   // pending fallback, if any
++#endif
+ 
+ H4P_UI_LIST                     h4pUserItems;
+ std::vector<std::string>        h4pUIorder;
+@@ -31,7 +38,9 @@ void H4P_WiFi::HAL_WIFI_setHost(const std::string& host){ WiFi.hostname(CSTR(hos
  
  void H4P_WiFi::HAL_WIFI_startSTA(){
      WiFi.mode(WIFI_STA); // poss lose?
@@ -121,7 +135,7 @@ index 2a591ac..33a0f7f 100644
  	WiFi.setAutoConnect(true);
  	WiFi.setAutoReconnect(true);
      WiFi.begin(CSTR(h4p[ssidTag()]),CSTR(h4p[pskTag()]));
-@@ -80,7 +82,8 @@ void H4P_WiFi::HAL_WIFI_disconnect(){ WiFi.disconnect(false,false); }
+@@ -80,7 +89,8 @@ void H4P_WiFi::HAL_WIFI_disconnect(){ WiFi.disconnect(false,false); }
  void H4P_WiFi::HAL_WIFI_setHost(const std::string& host){ WiFi.setHostname(CSTR(host)); }
  
  void H4P_WiFi::HAL_WIFI_startSTA(){
@@ -131,7 +145,7 @@ index 2a591ac..33a0f7f 100644
  	WiFi.setAutoReconnect(true);
  #if ESP_ARDUINO_VERSION_MAJOR < 3
      WiFi.setAutoConnect(true);
-@@ -207,8 +210,64 @@ void H4P_WiFi::_checkStatus()
+@@ -207,8 +217,64 @@ void H4P_WiFi::_checkStatus()
  
  }
  #endif
@@ -196,7 +210,16 @@ index 2a591ac..33a0f7f 100644
      if(!_dns53){
          if(_cannotConnectSTA()) _startAP();
          else HAL_WIFI_startSTA();
-@@ -277,6 +336,13 @@ void H4P_WiFi::_gotIP(){
+@@ -273,10 +339,22 @@ void H4P_WiFi::_defaultSync(const std::string& svc,const std::string& msg) {
+ void H4P_WiFi::_gotIP(){
+     _signalOff();
+     _connected = true;
++#if H4P_USE_WIFI_AP
++    // H4HARDEN:ap_fallback_ms connected: drop the pending fallback; the next
++    // outage arms a new one with the full delay.
++    if(h4pApFallback){ h4.cancel(h4pApFallback); h4pApFallback=nullptr; }
++#endif
+     if (WiFi.localIP() == IPAddress(0,0,0,0)) {
          QLOG("Prevents fake gotIP event");
          return;
      }
@@ -210,7 +233,7 @@ index 2a591ac..33a0f7f 100644
  
      h4p[ipTag()]=WiFi.localIP().toString().c_str();
      h4p[ssidTag()]=CSTR(WiFi.SSID());
-@@ -377,8 +443,43 @@ void H4P_WiFi::_init(){
+@@ -377,8 +455,57 @@ void H4P_WiFi::_init(){
  
  void H4P_WiFi::_lostIP(){
      h4.cancelSingleton(H4P_TRID_HOTA);
@@ -248,14 +271,28 @@ index 2a591ac..33a0f7f 100644
 +    // access point up on a board that had asked for it to stay off - apManual
 +    // stops _coreStart(), but nothing stopped this. Observed as an AP appearing
 +    // ~20s after every boot with no button pressed.
-+    if(!apManual && !_apUp) h4.once(30000,[this](){ if (!_connected && !apManual && !_apUp) _startAP(); });
++    // H4HARDEN:ap_fallback_ms How long a lost or never-made station connection
++    // is given before the hotspot opens: H4P_AP_FALLBACK_MS, default 30 s.
++    //
++    // Armed ONCE per outage. On the ESP8266 every failed join attempt raises
++    // STAMODE_DISCONNECTED and lands here, so re-queuing on each one left a
++    // 120-byte H4 task per attempt resident for the whole delay - at 60 s that
++    // is a dozen or more. The first disconnect starts the clock; later ones see
++    // it already running. _gotIP() cancels it, so the next outage gets a
++    // fresh, full delay rather than the remainder of a stale one.
++    if(!apManual && !_apUp && !h4pApFallback){
++        h4pApFallback=h4.once(H4P_AP_FALLBACK_MS,[this](){
++            h4pApFallback=nullptr;
++            if (!_connected && !apManual && !_apUp) _startAP();
++        });
++    }
 +#else
      _stopWebserver();
 +#endif
      if (_connected) {
          _connected = false;
  #if H4P_BLE_AVAILABLE
-@@ -395,13 +496,130 @@ uint32_t H4P_WiFi::_msg(std::vector<std::string> vs){
+@@ -395,13 +522,130 @@ uint32_t H4P_WiFi::_msg(std::vector<std::string> vs){
  }
  
  void H4P_WiFi::_rest(H4AW_HTTPHandler* handler){
@@ -387,7 +424,7 @@ index 2a591ac..33a0f7f 100644
  	},nullptr,H4P_TRID_REST);
  }
  
-@@ -410,16 +628,78 @@ std::string H4P_WiFi::_execute(const std::string &msg)
+@@ -410,16 +654,78 @@ std::string H4P_WiFi::_execute(const std::string &msg)
      std::string err="";
      uint32_t res=h4puncheckedcall<H4P_SerialCmd>(cmdTag())->_simulatePayload(msg,wifiTag());
      err=h4pGetErrorMessage(res);
@@ -469,7 +506,7 @@ index 2a591ac..33a0f7f 100644
  	return j;
  }
  
-@@ -468,8 +748,109 @@ void H4P_WiFi::_signalBad(){
+@@ -468,8 +774,109 @@ void H4P_WiFi::_signalBad(){
  
  void H4P_WiFi::_startWebserver(){
  	reset();
@@ -580,7 +617,7 @@ index 2a591ac..33a0f7f 100644
      _ws=new H4AW_HTTPHandlerWS("/ws");
      _ws->onOpen([this](H4AW_WebsocketClient* skt){
          h4.queueFunction([skt, this]{ 
-@@ -522,16 +903,37 @@ void H4P_WiFi::_startWebserver(){
+@@ -522,16 +929,37 @@ void H4P_WiFi::_startWebserver(){
      _ws->onTextMessage([this](H4AW_WebsocketClient* skt,const std::string& msg)
      {
          XLOG("onTextMessage %s", msg.c_str());
@@ -619,7 +656,7 @@ index 2a591ac..33a0f7f 100644
  
  	on("/rest",HTTP_GET,[this](H4AW_HTTPHandler* handler){ _rest(handler); });
  
-@@ -582,7 +984,10 @@ void H4P_WiFi::change(std::string ssid,std::string psk){ // add device / name?
+@@ -582,7 +1010,10 @@ void H4P_WiFi::change(std::string ssid,std::string psk){ // add device / name?
      h4p[pskTag()]=psk;
      h4p[ssidTag()]=ssid;
      _restart();
