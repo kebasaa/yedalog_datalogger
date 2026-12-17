@@ -2,7 +2,8 @@
 
     python calibrator.py      (or YedaCalibrator.exe, built by build.ps1)
 
-On connecting it sets the logger's clock from this PC, then follows the selected
+On connecting it checks the logger's clock against this PC's and offers to set
+it when it is off (also the "Set logger time" button), then follows the selected
 quantity live. Coefficient snapshots and every calibration step are appended to
 CSV files in a folder of your choice. See README.md.
 """

@@ -60,6 +60,19 @@ def _fmt(v, digits: int = 6) -> str:
     return "" if v is None else f"{v:.{digits}g}"
 
 
+def _fmt_offset(seconds: int) -> str:
+    """A clock offset for people: 7 s, 4 min 10 s, 3 h 2 min, 12 days."""
+    s = abs(int(seconds))
+    if s < 60:
+        return f"{s} s"
+    if s < 3600:
+        return f"{s // 60} min {s % 60} s"
+    if s < 86400:
+        return f"{s // 3600} h {s % 3600 // 60} min"
+    days = s // 86400
+    return f"{days} day{'s' if days != 1 else ''}"
+
+
 class ManualEntryDialog(QDialog):
     """Certificate values: a reference and what the sensor read at it (the set command)."""
 
@@ -110,7 +123,7 @@ class MainWindow(QMainWindow):
         self.info: Optional[P.LoggerInfo] = None
         self.snap: Optional[P.CalSnapshot] = None
         self.live: Optional[P.Live] = None
-        # Connection / clock handshake: "" -> "info1" -> "settime" -> "info2" -> "ready"
+        # Connection / clock handshake: "" -> "info1" -> ("ask" -> "settime" -> "info2") -> "ready"
         self.phase = ""
         self.clock_ok = False
         self.clock_offset: Optional[int] = None
@@ -153,7 +166,8 @@ class MainWindow(QMainWindow):
         refresh.clicked.connect(lambda: self._refresh_ports())
         self.connect_btn = QPushButton("Connect")
         self.connect_btn.clicked.connect(self._toggle_connect)
-        self.clock_btn = QPushButton("Set clock again")
+        self.clock_btn = QPushButton("Set logger time")
+        self.clock_btn.setToolTip("Set the logger's clock to this PC's time")
         self.clock_btn.clicked.connect(self._start_clock_set)
         self.device_lbl = QLabel("Not connected")
         self.device_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -462,6 +476,7 @@ class MainWindow(QMainWindow):
         frac = time.time() % 1.0
         delay_ms = int(((1.0 - frac) + 0.05) * 1000) % 1000
         QTimer.singleShot(delay_ms, self._send_settime)
+        self._set_enabled()
 
     def _send_settime(self):
         now = datetime.now(timezone.utc)
@@ -478,24 +493,57 @@ class MainWindow(QMainWindow):
         off_txt = "no clock" if offset is None else f"clock {offset:+d} s from PC"
         self.device_lbl.setText(f"<b>{info.dev}</b> · {info.board} · MAC {info.mac} · "
                                 f"firmware {info.ver} · {off_txt} ({info.clock})")
+        clock_right = offset is not None and abs(offset) <= CLOCK_TOLERANCE_S
         if self.phase == "info1":
-            self.statusBar().showMessage(f"Connected to {info.dev} ({off_txt}) - setting its clock")
-            self._start_clock_set()
-        elif self.phase == "info2":
-            if offset is not None and abs(offset) <= CLOCK_TOLERANCE_S:
-                self.clock_ok = True
-                self.phase = "ready"
-                self.statusBar().showMessage(f"Clock set from this PC ({offset:+d} s). Ready.")
-                self.link.send(P.CMD_CAL)
+            if clock_right:
+                self._become_ready(True, f"Connected to {info.dev}. Its clock agrees with "
+                                         f"this PC ({offset:+d} s). Ready.")
             else:
-                self.clock_ok = False
-                self.phase = "ready"
+                self._offer_clock_set(info, offset)
+        elif self.phase == "info2":
+            if clock_right:
+                self._become_ready(True, f"Logger time set from this PC ({offset:+d} s). Ready.")
+            else:
+                self._become_ready(False, f"The logger's clock is still {off_txt}.")
                 QMessageBox.warning(
-                    self, "Clock not set",
+                    self, "Time not set",
                     f"The logger's clock is still {off_txt} after setting it. "
                     "Calibration is blocked so no record carries a wrong time.\n\n"
-                    "Check the PC clock, then press 'Set clock again'.")
-            self._set_enabled()
+                    "Check the PC clock, then press 'Set logger time'.")
+        self._set_enabled()
+
+    def _offer_clock_set(self, info: P.LoggerInfo, offset: Optional[int]):
+        """The logger's clock is off (or it has none): ask before changing it."""
+        self.phase = "ask"                 # a late duplicate @info must not ask twice
+        pc = datetime.now(timezone.utc)
+        if offset is None:
+            what = "has no valid time"
+        else:
+            logger = datetime.fromtimestamp(info.utc, timezone.utc)
+            what = (f"is {_fmt_offset(offset)} {'ahead of' if offset > 0 else 'behind'} "
+                    f"this PC\n\nLogger:  {logger:%Y-%m-%d %H:%M:%S} UTC\n"
+                    f"This PC: {pc:%Y-%m-%d %H:%M:%S} UTC")
+        answer = QMessageBox.question(
+            self, "Set the logger's time?",
+            f"The clock of {info.dev or 'the logger'} {what}\n\n"
+            "Set it to this PC's time now? Calibration needs the two within "
+            f"±{CLOCK_TOLERANCE_S} s, so it stays blocked until the time is set.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if not self.link.connected:
+            return
+        if answer == QMessageBox.Yes:
+            self.statusBar().showMessage("Setting the logger's time from this PC…")
+            self._start_clock_set()
+        else:
+            self._become_ready(False, "Logger time not set: calibration is blocked until "
+                                      "you press 'Set logger time'.")
+
+    def _become_ready(self, clock_ok: bool, msg: str):
+        self.clock_ok = clock_ok
+        self.phase = "ready"
+        self.statusBar().showMessage(msg)
+        self.link.send(P.CMD_CAL)
+        self._set_enabled()
 
     # ================================================================= lines ==
     def _on_line(self, line: str):
@@ -919,12 +967,16 @@ class MainWindow(QMainWindow):
         self.hint_lbl.setText("\n".join(hints))
 
     def _set_enabled(self):
-        ready = self.link.connected and self.phase == "ready" and self.clock_ok
+        # linked: the logger answered and is followed. ready: also its clock is
+        # right, which calibration needs; backup, export and restore do not.
+        linked = self.link.connected and self.phase == "ready"
+        ready = linked and self.clock_ok
         open_ = bool(self.live and self.live.open)
         busy = (bool(self.pending_step) or bool(self.live and self.live.running)
                 or self.restore is not None)
         q = self._q()
-        self.clock_btn.setEnabled(self.link.connected)
+        self.clock_btn.setEnabled(self.link.connected and not busy
+                                  and self.phase not in ("ask", "settime", "info2"))
         self.start_btn.setEnabled(ready and not open_)
         self.stop_btn.setEnabled(ready and open_ and not busy)
         self.discard_btn.setEnabled(ready and open_ and not busy)
@@ -934,9 +986,9 @@ class MainWindow(QMainWindow):
         self.low_btn.setEnabled(steps and bool(q and q.has_diff))
         self.high_btn.setEnabled(steps and bool(q and q.has_diff))
         self.manual_btn.setEnabled(ready and open_ and not busy)
-        self.export_btn.setEnabled(ready and not busy)
-        self.backup_btn.setEnabled(ready and not busy)
-        self.restore_btn.setEnabled(ready and not busy and not open_)
+        self.export_btn.setEnabled(linked and not busy)
+        self.backup_btn.setEnabled(linked and not busy)
+        self.restore_btn.setEnabled(linked and not busy and not open_)
         self.start_btn.setEnabled(self.start_btn.isEnabled() and not busy)
 
     # =============================================================== helpers ==

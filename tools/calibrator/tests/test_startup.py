@@ -115,3 +115,90 @@ def test_info_answer_stops_the_wait(win, monkeypatch):
     assert win.info_wait is None
     assert win.clock_ok and win.phase == "ready"
     assert win.link.sent[-1] == P.CMD_CAL
+
+
+# ------------------------------------------------------------- logger time --
+def _info(utc):
+    return P.LoggerInfo.from_payload({"dev": "yeda1", "ver": "x", "board": "cosime",
+                                      "mac": "AA", "utc": utc, "clock": "rtc"})
+
+
+@pytest.fixture
+def asked(monkeypatch):
+    """Answers the 'Set the logger's time?' question; records what was asked."""
+    calls = {"answer": ui.QMessageBox.No, "texts": []}
+
+    def question(parent, title, text, *args):
+        calls["texts"].append(text)
+        return calls["answer"]
+
+    monkeypatch.setattr(ui.QMessageBox, "question", staticmethod(question))
+    return calls
+
+
+def _connect(win):
+    win.link = FakeLink(connected=True)
+    win._on_link_state(True, "Connected to COM6")
+
+
+def test_set_time_button(win):
+    assert win.clock_btn.text() == "Set logger time"
+    assert not win.clock_btn.isEnabled()          # nothing connected
+
+
+def test_right_clock_is_not_asked_about(win, asked):
+    _connect(win)
+    win._on_info(_info(int(time.time()) + 1))
+    assert asked["texts"] == []
+    assert win.clock_ok and win.phase == "ready"
+    assert win.link.sent[-1] == P.CMD_CAL
+    assert not any(c.startswith("settime/") for c in win.link.sent)
+
+
+def test_wrong_clock_declined_blocks_only_calibration(win, asked):
+    _connect(win)
+    win._on_info(_info(int(time.time()) - 3600))
+    assert len(asked["texts"]) == 1
+    assert "1 h 0 min behind this PC" in asked["texts"][0]
+    assert win.phase == "ready" and not win.clock_ok
+    assert win.link.sent[-1] == P.CMD_CAL         # quantities still load
+    assert not win.start_btn.isEnabled()
+    assert win.backup_btn.isEnabled() and win.export_btn.isEnabled()
+    assert win.clock_btn.isEnabled()
+    assert "Set logger time" in win.statusBar().currentMessage()
+
+
+def test_wrong_clock_accepted_sets_it(win, asked):
+    asked["answer"] = ui.QMessageBox.Yes
+    _connect(win)
+    win._on_info(_info(int(time.time()) + 600))
+    assert "10 min 0 s ahead of this PC" in asked["texts"][0]
+    assert win.phase == "settime"
+    assert not win.clock_btn.isEnabled()
+    win._send_settime()
+    assert win.link.sent[-1].startswith("settime/")
+    assert win.phase == "info2"
+
+
+def test_no_clock_is_asked_about_once(win, monkeypatch):
+    texts = []
+
+    def question(parent, title, text, *args):
+        texts.append(text)
+        win._on_info(_info(None))                 # a duplicate @info while the dialog is open
+        return ui.QMessageBox.No
+
+    monkeypatch.setattr(ui.QMessageBox, "question", staticmethod(question))
+    _connect(win)
+    win._on_info(_info(None))
+    assert len(texts) == 1
+    assert "has no valid time" in texts[0]
+    assert win.phase == "ready" and not win.clock_ok
+
+
+def test_offset_wording():
+    assert ui._fmt_offset(7) == "7 s"
+    assert ui._fmt_offset(-250) == "4 min 10 s"
+    assert ui._fmt_offset(3 * 3600 + 120) == "3 h 2 min"
+    assert ui._fmt_offset(86400) == "1 day"
+    assert ui._fmt_offset(12 * 86400) == "12 days"

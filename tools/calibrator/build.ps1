@@ -89,6 +89,10 @@ if (-not $SkipTests) {
 }
 
 Push-Location $here
+# PyInstaller replaces dist\YedaCalibrator\ whole, which would throw away the
+# settings of the copy run from there. Keep them, but out of the zip.
+$ini = Join-Path $here "dist\$name\$name.ini"
+$kept = if (Test-Path $ini) { [IO.File]::ReadAllBytes($ini) } else { $null }
 try {
   Write-Host "Freezing the app"
   Invoke-Checked "PyInstaller" {
@@ -112,5 +116,8 @@ try {
   Write-Host "           (unpack anywhere, then run $name\$name.exe from there)"
 }
 finally {
+  if ($null -ne $kept -and (Test-Path (Split-Path $ini))) {
+    [IO.File]::WriteAllBytes($ini, $kept)
+  }
   Pop-Location
 }

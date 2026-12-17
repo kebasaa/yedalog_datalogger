@@ -3,9 +3,12 @@
 A small desktop app that drives a calibration over the logger's USB port and keeps
 the record on the PC.
 
-- On connecting, it **sets the logger's clock from this PC** and checks that it
-  took (within ±2 s). Until then calibration is blocked, so no record carries a
-  wrong time.
+- On connecting, it **compares the logger's clock with this PC's**. If they
+  differ by more than 2 s, or the logger has no valid time, it shows both times
+  and asks whether to set the logger's time now. **Set logger time** does the
+  same at any moment, and checks that it took (within ±2 s). Calibration is
+  blocked while the clock is off, so no record carries a wrong time; backup,
+  restore and export still work.
 - A **live figure** follows every sensor of the selected quantity, raw and
   calibrated. When a step is sent, it marks the moment, shades the ten-reading
   measurement and writes the result next to it, so you can see the step take
@@ -71,8 +74,9 @@ the same zip as a downloadable workflow artifact.
 ## A calibration, step by step
 
 1. Plug the logger in, choose its port (it is listed first) and press
-   **Connect**. The app reads the logger's identity and sets its clock. The port
-   is opened without toggling DTR/RTS, so the logger is **not** reset.
+   **Connect**. The app reads the logger's identity and checks its clock; if
+   it is off, answer **Yes** to set it from this PC. The port is opened without
+   toggling DTR/RTS, so the logger is **not** reset.
 2. **Start session.** Nothing is written to the logger's flash until *Save &
    close*, and *Discard* throws everything away.
 3. Pick the **quantity** and the **sensor**. Sensor numbers are 0-based, as in
