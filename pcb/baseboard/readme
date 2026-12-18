@@ -1,1 +1,37 @@
+# COSIME baseboard: changes for the next revision
 
+Collected in December 2026 while looking for ways to save power. These are for
+the next board revision only; the existing boards stay as they are. No supply
+current has been measured yet, so the figures are from the schematic, the code
+and datasheets.
+
+## Power
+
+1. **Battery divider R19/R20** (4.7 kΩ each, see `src/dl_board.h`; not in the
+   parts list). It draws the battery voltage over 9.4 kΩ all the time, about
+   0.45 mA at 4.2 V. Use 1 MΩ each, with 100 nF from the ADC pin (GPIO1) to
+   ground so the ADC still reads correctly from the high resistance. The ratio
+   stays 1:2, so `DL_BATT_DIVIDER` stays 2.0.
+2. **Clock module** (Adafruit 5188, DS3231; the parts list links a different
+   DS3231 module). Cut the jumper of its power LED, and remove its SDA/SCL
+   pull-ups if the bus has its own.
+3. **GPS backup supply.** Feed V_BCKP of the M8N on J11 from +VIN, so the GPS
+   keeps its almanac between windows and gets a fix sooner.
+4. **Qwiic GPS (J12).** Switch its supply on the supply side, so it draws
+   nothing outside a GPS window.
+5. **ESP32-S3 module instead of the DevKitC.** The DevKitC's regulator, power
+   LED and USB-to-UART chip draw current all the time.
+6. **LEDs D1, D4 (power LED) and D5.** Check what they draw on battery and
+   whether they are needed.
+
+## To check on the next board
+
+- **Clock loses its time.** A coin cell is fitted, but every power cut, even
+  15 s, resets the time and the alarm. The cell's voltage does not seem to
+  reach the chip: measure BAT to GND on the module with the power off, and check
+  the cell and its holder. Without a kept time a sleeping logger does not wake.
+- **UART connector of the DevKitC.** On 17 December 2026 the ESP32 sent no boot
+  message there, and every press of RST made the USB-to-UART chip drop off USB.
+  Over the DevKitC's USB connector everything worked. Not explained.
+- **Sensor bus stuck.** The I2C bus was stuck several times and recovered only
+  after a power cycle. The cause is not known.
