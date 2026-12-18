@@ -404,6 +404,7 @@ Serial.print(F("- MicroSD:                  "));
   // heap the access point needs. Also migrates anything an older firmware left
   // in the globals, once.
   cal.storage_begin(quantities, numSensors);
+  cal.on_clock(dl_now_epoch);   // every point is stored with its date
   dl_calbk_begin();       // restores it from the SD card if it was wiped
 #endif
 

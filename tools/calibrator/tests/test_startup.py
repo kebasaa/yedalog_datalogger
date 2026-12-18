@@ -1,5 +1,6 @@
 """The window starts without a logger, explains a silent port, and follows
 ports being plugged in. Runs Qt offscreen: no window appears."""
+import json
 import os
 import time
 
@@ -673,3 +674,42 @@ def test_following_sensor_is_explained(stored):
     stored._update_hints()
     assert "Sensor 1 follows sensor 0" in stored.hint_lbl.text()
     assert "Sensor 0 follows" not in stored.hint_lbl.text()
+
+
+# ------------------------------------------------------------- dates of points --
+def _with_dates(stored, t_zero=None, t_low=None, flags=(2, 5)):
+    p = json.loads(json.dumps(H2O_AS_STORED))
+    p["q"][0].update(t_low=t_low, t_high=None)
+    for s, f in zip(p["q"][0]["s"], flags):
+        s.update(t_zero=t_zero, t_span=None, flag=f)
+    stored._on_cal(P.CalSnapshot.from_payload(p))
+    stored.span_ref.setText("20")
+    stored.link.sent.clear()
+
+
+def test_a_dated_zero_is_asked_about_by_its_age(stored, asked):
+    _with_dates(stored, t_zero=int(time.time()) - 600)
+    stored._update_hints()
+    assert "zero done 10 min" in stored.hint_lbl.text()
+    stored._do_span()                                  # 10 min old, from before connecting
+    assert asked["texts"] == [] and len(_steps(stored)) == 1
+    stored.pending_step = None
+    _with_dates(stored, t_zero=int(time.time()) - 3 * 86400 - 60)
+    stored._do_span()
+    assert "is 3 days old" in asked["texts"][0] and _steps(stored) == []
+
+
+def test_dates_are_shown(stored):
+    t = 1797590820
+    _with_dates(stored, t_zero=t)
+    assert stored.table.horizontalHeaderItem(12).text() == "Zero done"
+    assert stored.table.item(0, 12).text() == ui._fmt_date(t) and stored.table.item(0, 14).text() == ""
+    d = ui.ClearPointsDialog(stored._q(), stored)
+    assert ui._fmt_date(t) in d.boxes[("zero", 0)].text()
+    assert "no date" in d.boxes[("diff", None)].text()
+
+
+def test_unused_differential_is_explained(stored):
+    _with_dates(stored, flags=(2, 2))
+    stored._update_hints()
+    assert "The differential is not used" in stored.hint_lbl.text()

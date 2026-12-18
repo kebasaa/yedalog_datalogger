@@ -145,6 +145,20 @@ apart from measured ones. Clear any you do not trust with `calput/<name>/nan`.
 YedaCalibrator no longer starts a new dated `steps_<time>.csv` for every step
 after a change of columns: rows go to the newest file with the current columns.
 
+### Every calibration point has a date, and the newest calibration wins
+
+A sensor's own zero and span always beat the differential, even one measured
+later. The logger now stores when each zero, span and differential point was
+measured, and a differential that is newer than a sensor's own zero and span is
+used instead of them. If both sensors have a zero and span, the one calibrated last
+is the one followed (README, *The newest calibration wins*).
+
+Points stored before this have no date and count as oldest, so nothing changes
+until something new is measured. YedaCalibrator shows the dates in the
+Coefficients tab and when clearing points, says which calibration is in use, and
+keeps the dates in backups and in `calibrations.csv`. The new columns start a new
+file, `calibrations_<time>.csv`. The log on the SD card keeps its columns.
+
 ### No time limit between the points of a calibration
 
 A span was accepted only within 2 hours of the zero, and a differential high point
@@ -155,7 +169,7 @@ day was refused with "no zero for this sensor yet" although the zero was stored.
 Now a span works with any stored zero of that sensor, and a high point with any
 stored low point, so a single point can be redone on its own. The wait of at least
 10 seconds after a zero or low point stays. YedaCalibrator asks first when the
-point it builds on is over 2 hours old or from before it connected.
+point it builds on is over 2 hours old or has no date.
 
 ### Stored calibration points can be cleared in YedaCalibrator
 

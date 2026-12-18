@@ -1063,6 +1063,12 @@ uint32_t caljson_cmd(std::vector<std::string> vs) {
     dl_at_out.print(']');
     int n = dl_sensor_count(gas);
     q.i("n", n);
+    // When the points were measured: epoch seconds, null without a date
+    auto when = [&gas](DlAt& o, const char* k, int s, const char* type){
+      uint32_t t = cal.point_time(gas, s, type);
+      if(t) o.i(k, (long)t); else o.str(k, nullptr);
+    };
+    when(q, "t_low", 0, "diff"); when(q, "t_high", 1, "diff");
     q.key("s"); dl_at_out.print('[');
     for(int s = 0; s < n; s++){
       if(s) dl_at_out.print(',');
@@ -1076,6 +1082,7 @@ uint32_t caljson_cmd(std::vector<std::string> vs) {
           e.num(k, cal.read_var(String(d) + "_" + gas + "_" + String(s) + "_" + t));
         }
       }
+      when(e, "t_zero", s, "zero"); when(e, "t_span", s, "span");
       e.end();
     }
     dl_at_out.print(']');

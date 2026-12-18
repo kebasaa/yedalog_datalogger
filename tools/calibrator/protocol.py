@@ -102,6 +102,8 @@ class SensorCal:
     offset: Optional[float]
     flag: int
     points: dict[str, Optional[float]] = field(default_factory=dict)
+    # When the zero and the span were measured, epoch seconds (None: no date)
+    times: dict[str, Optional[int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -113,6 +115,9 @@ class Quantity:
     modes: list[str]
     count: int
     sensors: list[SensorCal] = field(default_factory=list)
+    t_low: Optional[int] = None       # when the differential points were measured
+    t_high: Optional[int] = None
+    dated: bool = False               # the firmware stores dates (December 2026 and later)
 
     @property
     def has_span(self) -> bool:
@@ -139,11 +144,13 @@ class CalSnapshot:
                 sensors.append(SensorCal(
                     sensor=i, gain=s.get("gain"), offset=s.get("offset"),
                     flag=int(s.get("flag", -1)),
-                    points={k: s.get(k) for k in POINT_KEYS}))
+                    points={k: s.get(k) for k in POINT_KEYS},
+                    times={k: s.get(f"t_{k}") for k in ("zero", "span")}))
             qs.append(Quantity(name=q.get("name", ""), unit=q.get("unit", ""),
                                zero_unit=q.get("zu", ""), span_unit=q.get("su", ""),
                                modes=list(q.get("modes", [])), count=int(q.get("n", 0)),
-                               sensors=sensors))
+                               sensors=sensors, t_low=q.get("t_low"),
+                               t_high=q.get("t_high"), dated="t_low" in q))
         return cls(open=bool(p.get("open")), pending=int(p.get("pending", 0)),
                    utc=p.get("utc"), quantities=qs)
 
@@ -267,6 +274,17 @@ def cmd_put(name: str, value: Optional[float]) -> str:
     if not re.fullmatch(r"[A-Za-z0-9_]+", name):
         raise ValueError(f"not a stored value name: {name!r}")
     return f"calput/{name}/{'nan' if value is None else _num(value)}"
+
+
+# The logger stores a point's date as time_<quantity>_<sensor>_<zero|span|diff>, in
+# minutes since 2020. A differential point covers both sensors, so there the
+# sensor number says which point: 0 the low one, 1 the high one.
+TIME_BASE = 1577836800
+
+
+def date_value(epoch: float) -> int:
+    """An epoch time as the number calput takes for a time_ value."""
+    return int(epoch - TIME_BASE) // 60
 
 
 AVG_MIN_S, AVG_MAX_S, AVG_DEFAULT_S = 5, 300, 10   # calavg limits, as in the firmware

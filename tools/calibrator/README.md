@@ -188,8 +188,8 @@ downloadable workflow artifacts, named after the commit.
    `steps.csv` records how many readings each result averages.
    - **Zero:** enter the reference in the unit shown, then *Calibrate zero*.
    - **Span:** at least 10 s after the zero of the same sensor. An older zero
-     works too, also from before a power cut; if it is over 2 h old, or from
-     before you connected, the app asks first, because the sensor may have
+     works too, also from before a power cut; if it is over 2 h old, or has
+     no date, the app asks first, because the sensor may have
      drifted since. For h2o the span reference is the **dew point** of the
      generator in °C.
    - **Differential:** *low point* then *high point*, at least 10 s apart, with
@@ -198,7 +198,9 @@ downloadable workflow artifacts, named after the commit.
      that belonged to the previous one, so redo that too.
      After a diff, both sensors read the same: the less calibrated one follows
      the other through the diff points. A sensor with its own zero **and** span
-     keeps them; one with only a zero or only a span defers to the diff. With
+     keeps them, unless the diff is newer: the logger stores the date of every
+     point, and the newest calibration wins. One with only a zero or only a span
+     always defers to the diff. With
      no own points on either, sensor 0 is the one followed and stays raw. With a
      single gas, the low point alone is enough (an offset); the high point adds
      the slope. The full rule, with a table of cases, is in the main README
@@ -226,13 +228,13 @@ says so. The logger's own copy is not affected.
 ## Clearing stored points
 
 If calibrating one sensor also changes the other, there are differential points
-stored: a sensor without its own zero **and** span follows the other sensor
-through them. The app says so below the steps. To separate the two, clear the
+stored: a sensor without its own zero **and** span, or with older ones, follows
+the other sensor through them. The app says so below the steps. To separate the two, clear the
 differential:
 
 1. **Start session** and pick the quantity.
 2. **Clear stored points…** lists the zero and span of each sensor and the
-   differential, with their values. Tick what should go, then **Clear**. The
+   differential, with their values and dates. Tick what should go, then **Clear**. The
    differential is one measurement of both sensors, so it is cleared for both.
 3. **Save & close**. Until then *Discard* brings the points back.
 
@@ -265,8 +267,9 @@ The restore warns before writing values to a different logger than the one
 they came from (by MAC address), because calibration belongs to the individual
 sensors. Quantities or sensors the logger does not have are skipped and listed.
 
-What is backed up is the stored points (references and sensor readings), not
-gain and offset. The logger derives those from the points, so restoring the
+What is backed up is the stored points (references and sensor readings) and their
+dates, not gain and offset. A backup from before the logger stored dates restores
+the points without one, so they count as old. The logger derives those from the points, so restoring the
 points restores the coefficients exactly.
 
 The **Console** tab shows everything the logger prints, and you can type any
@@ -289,6 +292,7 @@ lines and messages only, not the rest of what the logger prints to USB.
 | `flag`, `flag_text` | How it is calibrated: 0 raw, 1 own zero or span (offset), 2 own zero and span (line), 5 follows the other sensor through one diff point, 6 through the low and high diff points. Rows from loggers with older firmware use the older flags (-1 raw, 0 two-point, 1-3 differential, 4 single-point offset); `flag_text` is always right for the row. See [Calibration flags](../../README.md#calibration-flags) |
 | `ref_zero`, `sen_zero`, `ref_span`, `sen_span` | Reference value and the sensor's reading at it, for zero and span |
 | `ref_diff`, `sen_diff` | The sensor's reading at the differential low and high point |
+| `zero_utc`, `span_utc`, `diff_low_utc`, `diff_high_utc` | When each point was measured or entered, to the minute (empty: no date) |
 
 `steps.csv` has one row per step:
 - `kind`: zero, span or diff

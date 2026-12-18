@@ -11,6 +11,7 @@
 #define CAL_FS LittleFS
 #include "h4_wrapper.h"
 #include <cmath>
+#include <algorithm>
 #include "Utils.h"
 
 // Per-lookup trace, compiled out unless CAL_VERBOSE (see Calibration.h).
@@ -20,6 +21,11 @@
 #else
 #define CAL_TRACE(g, s, msg) do {} while (0)
 #endif
+
+// "time" itself, or the name of a stored date
+static bool cal_is_time(const char* name){ return name[0] == 't'; }
+static bool cal_is_time(const String& name){ return cal_is_time(name.c_str()); }
+static bool cal_is_time(const std::string& name){ return cal_is_time(name.c_str()); }
 
 // About seven significant digits, via %.*f rather than %g: %f is what the rest
 // of this firmware already relies on, on both cores. "nan" for NaN.
@@ -335,8 +341,12 @@ bool Cal::session_open(void) const {
   return _session;
 }
 
+
+// The dates come with the values they belong to, so they are not counted
 size_t Cal::pending_count(void) const {
-  return _pending.size();
+  size_t n = 0;
+  for(auto& entry : _pending){ if(!cal_is_time(entry.first)) n++; }
+  return n;
 }
 
 void Cal::open_session(void){
@@ -356,6 +366,7 @@ bool Cal::commit_session(void){
   // since, so a partial calibration rewrites every other value exactly as it
   // already was. There is no read-modify-write for a power cut to catch halfway.
   std::vector<std::pair<int, float>> before;      // to undo a write that failed
+  size_t changed = 0;                             // without the dates
   for(auto& entry : _pending){
     int idx = _slot(entry.first);
     if(idx < 0){ continue; }
@@ -363,6 +374,7 @@ bool Cal::commit_session(void){
                 (_values[idx] == entry.second);
     if(same){ continue; }
     before.push_back({idx, _values[idx]});
+    if(!cal_is_time(entry.first)){ changed++; }
     _values[idx] = entry.second;
   }
   if(!before.empty() && !_persist_values()){
@@ -373,14 +385,14 @@ bool Cal::commit_session(void){
   _session = false;
 
   if(!before.empty()){
-    Serial.print("Calibration: saved "); Serial.print(before.size()); Serial.println(" value(s)");
+    Serial.print("Calibration: saved "); Serial.print(changed); Serial.println(" value(s)");
   }
   return true;
 }
 
 void Cal::discard_session(void){
   if(!_session){ return; }
-  size_t dropped = _pending.size();
+  size_t dropped = pending_count();
   _pending.clear();
   _session = false;
   Serial.print("Calibration session discarded, "); Serial.print(dropped); Serial.println(" change(s) thrown away");
@@ -429,6 +441,7 @@ static float decode_cal_value(const std::string& stored){
 
 void Cal::show_all_calibrations(std::vector<String> quantities, int numSensors) {
   for (auto& dataType : _dataTypes) {
+    if(cal_is_time(dataType)){ continue; }       // the dates: show_cal prints them readably
     for (auto& gas : quantities) {
       for (int sensor = 0; sensor < numSensors; sensor++) {
         for (auto& calType : calTypes) {
@@ -460,7 +473,7 @@ bool Cal::reset_all_calibrations(std::vector<String> quantities, int numSensors)
           std::string name = std::string(var_name.c_str());
           if(std::isnan(read_var(var_name)) && (_pending.find(name) == _pending.end())){ continue; }
           erase_var(name);
-          erased++;
+          if(!cal_is_time(dataType)){ erased++; }
         }
       }
     }
@@ -507,9 +520,42 @@ int Cal::set_calibration_coeff(String calType, String currentGas, int currentSen
   return(0);
 }
 
+static const uint32_t CAL_TIME_BASE = 1577836800UL;   // 2020-01-01 00:00 UTC
+
+String Cal::_time_name(const String& gas, int sensor, const String& calType){
+  return "time_" + gas + "_" + String(sensor) + "_" + calType;
+}
+
+void Cal::_stamp(const String& gas, int sensor, const String& calType){
+  uint32_t now = _clock ? _clock() : 0;
+  String name = _time_name(gas, sensor, calType);
+  if(now > CAL_TIME_BASE){ update_var(name, float((now - CAL_TIME_BASE) / 60)); return; }
+  Serial.println(F("No clock set: this point is stored without a date and counts as old"));
+  if(!std::isnan(read_var(name))){ update_var(name, float(NAN)); }
+}
+
+float Cal::_when(const String& gas, int sensor, const String& calType){
+  float m = read_var(_time_name(gas, sensor, calType));
+  return std::isnan(m) ? 0.0f : m;
+}
+
+uint32_t Cal::point_time(const String& gas, int sensor, const String& calType){
+  float m = _when(gas, sensor, calType);
+  return m > 0.0f ? CAL_TIME_BASE + (uint32_t)m * 60UL : 0;
+}
+
 bool Cal::put_value(String name, float val){
   if(_slot(std::string(name.c_str())) < 0){ return(false); }
   update_var(name, val);
+  if(!cal_is_time(name)){
+    // The date belonged to the value that was there before. A known name, so it
+    // reads ref_<quantity>_<sensor>_<zero|span|diff>, each type 4 letters.
+    int s = name.length() - 6;                            // the sensor digit
+    String type = name.substring(s + 2);
+    int which = (type == "diff") ? (name[0] == 'r' ? 0 : 1) : name[s] - '0';
+    String date = _time_name(name.substring(4, s - 1), which, type);
+    if(!std::isnan(read_var(date))){ update_var(date, float(NAN)); }
+  }
   return(true);
 }
 
@@ -521,6 +567,7 @@ void Cal::set_calibration_point(String calType, String currentGas, int currentSe
                 var_measured.c_str(), cal_fmt(measured, b, sizeof(b)));
   update_var(var_reference, ref);
   update_var(var_measured, measured);
+  _stamp(currentGas, currentSensor, calType);
 }
 
 float Cal::read_calibration_var(String dataType, String calType, String currentGas, int currentSensor){
@@ -569,7 +616,7 @@ float Cal::read_calibration_var(String dataType, String calType, String currentG
 // offset), 0 none.
 Cal::OwnCal Cal::_own(const String& gas, int sensor){
   OwnCal o;
-  o.gain = 1.0f; o.offset = 0.0f; o.rank = 0;
+  o.gain = 1.0f; o.offset = 0.0f; o.rank = 0; o.when = 0.0f;
   String p = "_" + gas + "_" + String(sensor) + "_";
   float rz = read_var("ref" + p + "zero"), sz = read_var("sen" + p + "zero");
   float rs = read_var("ref" + p + "span"), ss = read_var("sen" + p + "span");
@@ -584,6 +631,9 @@ Cal::OwnCal Cal::_own(const String& gas, int sensor){
   } else if(span){
     o.offset = rs - ss; o.rank = 1;
   }
+  // As new as its newest point
+  if(zero){ o.when = _when(gas, sensor, "zero"); }
+  if(span){ o.when = std::max(o.when, _when(gas, sensor, "span")); }
   return o;
 }
 
@@ -615,19 +665,19 @@ Cal::CalibrationCoeffs Cal::get_calibration_coefficients(String currentGas, int 
   if(currentSensor < 0 || currentSensor >= (int)MAX_SENSORS){ return coeffs; }
 
   OwnCal own = _own(currentGas, currentSensor);
-  if(own.rank == 2){
-    coeffs.gain = own.gain; coeffs.offset = own.offset; coeffs.flag = CAL_TWO_POINT;
-    CAL_TRACE(currentGas, currentSensor, "own zero and span (flag 2)");
-    return coeffs;
-  }
-
   if(_numSensors >= 2){
     int otherSensor = (currentSensor == 0) ? 1 : 0;
     OwnCal other = _own(currentGas, otherSensor);
-    // The anchor keeps its own calibration; the other follows it.
-    bool is_anchor = (own.rank > other.rank) || (own.rank == other.rank && currentSensor == 0);
+    // The anchor keeps its own calibration; the other follows it. It is the
+    // sensor with more own points, else the one calibrated last, else sensor 0.
+    bool is_anchor = (own.rank != other.rank) ? own.rank > other.rank
+                   : (own.when != other.when) ? own.when > other.when
+                   : currentSensor == 0;
     float gd, od;
     int pairs = is_anchor ? 0 : _diff_map(currentGas, otherSensor, currentSensor, gd, od);
+    // An own zero and span is given up only for a differential that is newer
+    if(pairs && own.rank == 2 &&
+       std::max(_when(currentGas, 0, "diff"), _when(currentGas, 1, "diff")) <= own.when){ pairs = 0; }
     if(pairs){
       // other_cal(anchor_raw) with anchor_raw = gd * raw + od
       coeffs.gain   = other.gain * gd;
@@ -638,7 +688,10 @@ Cal::CalibrationCoeffs Cal::get_calibration_coefficients(String currentGas, int 
     }
   }
 
-  if(own.rank == 1){
+  if(own.rank == 2){
+    coeffs.gain = own.gain; coeffs.offset = own.offset; coeffs.flag = CAL_TWO_POINT;
+    CAL_TRACE(currentGas, currentSensor, "own zero and span (flag 2)");
+  } else if(own.rank == 1){
     coeffs.offset = own.offset; coeffs.flag = CAL_ONE_POINT;
     CAL_TRACE(currentGas, currentSensor, "own single point (flag 1)");
   }
@@ -722,6 +775,7 @@ String Cal::get_all_cal_header(std::vector<String> quantities, int numSensors){
   for (auto& gas : quantities) {
     for (int sensor = 0; sensor < numSensors; sensor++) {
       for (auto& dataType : _dataTypes) {
+        if(cal_is_time(dataType)){ continue; }   // the columns of the log stay as they were
         for (auto& calType : calTypes) {
           cal_header += dataType + "_" + gas + "_" + String(sensor) + "_" + calType + ",";
         }
@@ -742,6 +796,7 @@ String Cal::get_all_cal_data(std::vector<String> quantities, int numSensors){
   for (auto& gas : quantities) {
     for (int sensor = 0; sensor < numSensors; sensor++) {
       for (auto& dataType : _dataTypes) {
+        if(cal_is_time(dataType)){ continue; }   // the columns of the log stay as they were
         for (auto& calType : calTypes) {
           cal_data += String(read_var(dataType + "_" + gas + "_" + String(sensor) + "_" + calType), 6) + ",";
         }
@@ -798,6 +853,7 @@ int Cal::set_differential_coeff(String dataType, String currentGas,
 
   update_var(var_sen0, sen0_measurement);
   update_var(var_sen1, sen1_measurement);
+  _stamp(currentGas, dataType == "ref" ? 0 : 1, "diff");
   // A new low point starts a new pair: a high point from before it belongs
   // to another low point and would bend the line.
   if(dataType == "ref"){
@@ -806,6 +862,7 @@ int Cal::set_differential_coeff(String dataType, String currentGas,
       String high = "sen_" + currentGas + "_" + String(s) + "_diff";
       if(!std::isnan(read_var(high))) update_var(high, float(NAN));
     }
+    if(_when(currentGas, 1, "diff") > 0.0f) update_var(_time_name(currentGas, 1, "diff"), float(NAN));
   }
 
   return(0); // No error

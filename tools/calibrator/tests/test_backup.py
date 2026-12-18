@@ -83,3 +83,31 @@ def test_cmd_put():
     assert P.cmd_put("ref_co2_1_zero", None) == "calput/ref_co2_1_zero/nan"
     with pytest.raises(ValueError):
         P.cmd_put("bad/name", 1.0)
+
+
+def _dated(t_zero, t_low):
+    p = _cal_payload()
+    q = next(q for q in p["q"] if q["name"] == "co2")
+    q.update(t_low=t_low, t_high=None)
+    for s in q["s"]:
+        s.update(t_zero=t_zero, t_span=None)
+    return P.CalSnapshot.from_payload(p)
+
+
+def test_dates_are_restored_after_the_values():
+    t = P.TIME_BASE + 3_661_234 * 60
+    snap = _dated(t, t + 120)
+    plan = plan_restore(snap, snap)
+    assert [n for n, _ in plan.puts[12:]] == ["time_co2_0_zero", "time_co2_1_zero", "time_co2_0_diff"]
+    assert plan.puts[12][1] == 3_661_234 and plan.puts[14][1] == 3_661_236
+    assert P.cmd_put(*plan.puts[12]) == "calput/time_co2_0_zero/3661234"
+    assert plan.values == 4                            # points, without the dates
+    assert compare(snap, snap) == []
+    assert compare(snap, _dated(t, None)) and not compare(_dated(None, None), snap)
+
+
+def test_dates_are_not_sent_to_older_firmware():
+    old = P.CalSnapshot.from_payload(_cal_payload())
+    dated = _dated(P.TIME_BASE + 60, None)
+    assert not any(n.startswith("time_") for n, _ in plan_restore(dated, old).puts)
+    assert compare(dated, old) == []

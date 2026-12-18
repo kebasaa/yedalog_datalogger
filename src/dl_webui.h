@@ -1306,6 +1306,20 @@ uint32_t cal_discard_cmd(std::vector<std::string> vs) {
 uint32_t cal_show_cmd(std::vector<std::string> vs) {
   dl_notify("Calibration coefficients:");
   cal.show_all_calibrations(quantities, numSensors);
+  // When the points were measured, where known. The differential covers both
+  // sensors: 0 holds the date of its low point, 1 of its high one.
+  for (auto& gas : quantities) {
+    for (auto& type : cal.calTypes) {
+      for (int s = 0; s < numSensors; s++) {
+        uint32_t t = cal.point_time(gas, s, type);
+        if (!t) continue;
+        char when[24];
+        format_utc_timestamp(t, when, sizeof(when));
+        Serial.printf_P(PSTR("  - %s %s %s: done %s UTC\n"), gas.c_str(), type.c_str(),
+                        type != "diff" ? (s ? "1" : "0") : (s ? "high" : "low"), when);
+      }
+    }
+  }
   return H4_CMD_OK;
 }
 

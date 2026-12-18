@@ -82,3 +82,14 @@ def test_snapshot_flag_text_follows_the_loggers_scheme(tmp_path):
     path = Store(tmp_path).write_snapshot(snap, info, "s", "save")
     r = dict(zip(*_rows(path)[:2]))
     assert r["flag"] == "0" and r["flag_text"] == "raw (uncalibrated)"
+
+
+def test_snapshot_has_the_dates(tmp_path):
+    p = P.parse_line(CAL)[1]
+    q = next(q for q in p["q"] if q["name"] == "co2")
+    q["t_low"] = 1797590820
+    q["s"][0]["t_zero"] = 1797580800
+    path = Store(tmp_path).write_snapshot(P.CalSnapshot.from_payload(p), _info(), "s", "save")
+    r = dict(zip(*_rows(path)[:2]))
+    assert r["zero_utc"] == iso(1797580800) and r["diff_low_utc"] == iso(1797590820)
+    assert r["span_utc"] == "" and r["diff_high_utc"] == ""

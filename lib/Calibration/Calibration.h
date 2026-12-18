@@ -70,7 +70,7 @@ class Cal {
     // Values live in the fixed array below rather than in H4's globals map. That
     // map cost ~120 bytes per entry and a fully calibrated two-sensor logger has
     // 60 of them - around 7 KB, on a board that has about 10 KB of heap free with
-    // the WiFi access point running. The array is 240 bytes and does not grow
+    // the WiFi access point running. The array is 432 bytes and does not grow
     // with how much has been calibrated. See the .cpp for the file format.
     void  storage_begin(const std::vector<String>& quantities, int numSensors);
 
@@ -89,6 +89,19 @@ class Cal {
     bool  restore(const LineSource& source);         // load it and save it internally
     void  on_saved(std::function<void()> fn) { _on_saved = fn; }
 
+    // ---- When the points were measured ------------------------------------
+    // Every zero, span and differential point is stored with its date, because
+    // the newest calibration wins (get_calibration_coefficients). on_clock()
+    // supplies the time: epoch seconds, or 0 while there is none, and then the
+    // point gets no date and counts as older than any that has one.
+    //
+    // Stored like the values, as time_<quantity>_<sensor>_<zero|span|diff>, in
+    // minutes since 2020: epoch seconds do not fit a float exactly, these do
+    // until 2051. A differential point covers both sensors, so there the sensor
+    // number says which point: 0 the low one, 1 the high one.
+    void     on_clock(std::function<uint32_t()> fn) { _clock = fn; }
+    uint32_t point_time(const String& gas, int sensor, const String& calType);   // epoch, 0: no date
+
     // Functions
     void  show_all_calibrations(std::vector<String> quantities, int numSensors);
     bool  reset_all_calibrations(std::vector<String> quantities, int numSensors);   // false: not written
@@ -105,7 +118,8 @@ class Cal {
     void  set_calibration_point(String calType, String currentGas, int currentSensor, float ref, float measured);
     // Write one stored value by its name (e.g. sen_co2_1_diff), exactly as given;
     // NaN clears it. For restoring a backup. False when this build has no slot
-    // by that name.
+    // by that name. Writing a ref_ or sen_ value drops its point's date, so write
+    // the date (time_...) after the values.
     bool  put_value(String name, float val);
     CalibrationCoeffs get_calibration_coefficients(String currentGas, int currentSensor);
     CalibrationResult calibrate_linear(String currentGas, int currentSensor, float currentMeasurement);
@@ -128,11 +142,12 @@ class Cal {
   private:
     // ---- Value storage ----------------------------------------------------
     // Sized for the compile-time maximum, not the configured one, so the array
-    // is a fixed 2 * 8 * 2 * 3 floats regardless of how many quantities this
-    // build ends up using. 240 bytes of that is live for the usual five.
-    static const size_t MAX_QUANTITIES = 8;
+    // is a fixed 3 * 6 * 2 * 3 floats regardless of how many quantities this
+    // build ends up using. 360 bytes of that is live for the usual five. Loading
+    // and saving each need a copy of it on the stack, 4 KB in all on the ESP8266.
+    static const size_t MAX_QUANTITIES = 6;
     static const size_t MAX_SENSORS    = 2;
-    static const size_t CAL_SLOTS      = 2 * MAX_QUANTITIES * MAX_SENSORS * 3;
+    static const size_t CAL_SLOTS      = 3 * MAX_QUANTITIES * MAX_SENSORS * 3;
 
     float               _values[CAL_SLOTS];
     std::vector<String> _quantities;      // copied once in storage_begin()
@@ -162,7 +177,12 @@ class Cal {
     // whether the file is rewritten straight away.
     void write_var(const std::string& name, float val, bool save);
     // Measured sensor value ("sen") or reference ("ref"), as the reference value also needs to be stored
-    std::vector<String> _dataTypes = {"sen", "ref"};
+    // and its date ("time", see on_clock)
+    std::vector<String> _dataTypes = {"sen", "ref", "time"};
+    std::function<uint32_t()> _clock;
+    static String _time_name(const String& gas, int sensor, const String& calType);
+    void  _stamp(const String& gas, int sensor, const String& calType);   // date it now
+    float _when(const String& gas, int sensor, const String& calType);    // as stored, 0: no date
 
     // Calibration values changed since the session was opened, not yet written
     // to flash. Empty whenever no session is open.
@@ -179,7 +199,7 @@ class Cal {
     int   _qidx(const String& gas) const;   // index into _quantities, or -1
 
     // How stored points become coefficients: see get_calibration_coefficients().
-    struct OwnCal { float gain; float offset; int rank; };
+    struct OwnCal { float gain; float offset; int rank; float when; };
     OwnCal _own(const String& gas, int sensor);
     int    _diff_map(const String& gas, int anchor, int other, float& gd, float& od);
 };

@@ -20,7 +20,8 @@ STEP_FILE = "steps.csv"
 
 CAL_COLUMNS = ["pc_utc", "logger_utc", "event", "logger_mac", "device", "firmware",
                "session_id", "quantity", "unit", "sensor", "gain", "offset", "flag",
-               "flag_text", *POINT_KEYS]
+               "flag_text", *POINT_KEYS,
+               "zero_utc", "span_utc", "diff_low_utc", "diff_high_utc"]
 
 STEP_COLUMNS = ["pc_utc", "logger_utc", "logger_mac", "session_id", "kind", "quantity",
                 "sensor", "point", "reference", "ref_unit", "measured", "accepted",
@@ -91,6 +92,8 @@ class Store:
                        "sensor": s.sensor, "gain": s.gain, "offset": s.offset,
                        "flag": s.flag, "flag_text": flag_text(s.flag, info.flags)}
                 row.update(s.points)
+                row.update(zero_utc=iso(s.times.get("zero")), span_utc=iso(s.times.get("span")),
+                           diff_low_utc=iso(q.t_low), diff_high_utc=iso(q.t_high))
                 rows.append(row)
         return self._append(CAL_FILE, CAL_COLUMNS, rows)
 

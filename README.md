@@ -274,17 +274,20 @@ Timing rules the firmware enforces:
 
 The logger stores only the points that were measured or entered: per sensor a
 zero and a span (reference and reading), and per quantity the two sensors'
-readings at the differential low and high points. Gain and offset are worked out
-from them on every reading, per quantity and sensor:
+readings at the differential low and high points, each with the date it was
+measured or entered. Gain and offset are worked out from them on every reading,
+per quantity and sensor:
 
-1. **A sensor with its own zero and span** uses them: a line through both. Its
-   own complete points always win.
+1. **A sensor with its own zero and span** uses them: a line through both. They
+   give way only to a **newer** differential (see
+   [The newest calibration wins](#the-newest-calibration-wins)).
 2. **Otherwise, if there are differential points**, the sensor follows the other
    sensor through them. The diff maps one sensor's reading onto the other's, so
    both read the same wherever the diff points were taken. The other sensor, the
    *anchor*, keeps its own calibration: its zero and span, else its one point as
    an offset, else raw. The anchor is the sensor with more own points (zero and
-   span, then one point, then none); on a tie, sensor 0. A low point alone gives
+   span, then one point, then none); on a tie, the one calibrated last, and
+   without dates sensor 0. A low point alone gives
    an offset; low and high give a line. Either sensor can be the anchor: with
    zero and span only on sensor 1, sensor 0 follows sensor 1.
 3. **Otherwise** one own point (a zero or a span) gives an offset, and none
@@ -292,14 +295,15 @@ from them on every reading, per quantity and sensor:
 
 So after a differential calibration both sensors agree, with or without a high
 point, and after zero or span steps on both sensors with the same gas, both read
-that gas's value. A sensor with only one own point defers to the diff: in that
-case its own point is kept but not used.
+that gas's value. A sensor with only one own point defers to the diff, whatever
+the dates: in that case its own point is kept but not used.
 
 | Sensor 0 own points | Sensor 1 own points | Diff points | Sensor 0 | Sensor 1 |
 | --- | --- | --- | --- | --- |
 | none | none | none | raw (0) | raw (0) |
 | zero | zero | none | offset (1) | offset (1) |
-| zero + span | zero + span | any | line (2) | line (2) |
+| zero + span | zero + span | none, or older than both | line (2) | line (2) |
+| zero + span | zero + span, older | newer than sensor 1's | line (2), the anchor | follows sensor 0 (5 or 6) |
 | none | none | low | raw (0) | follows sensor 0 (5) |
 | none | none | low + high | raw (0) | follows sensor 0 (6) |
 | zero + span | none | low + high | line (2) | follows sensor 0's calibration (6) |
@@ -307,6 +311,20 @@ case its own point is kept but not used.
 | zero | zero | low | offset (1), the anchor | follows sensor 0 (5), own zero unused |
 | zero | zero + span | low | follows sensor 1 (5) | line (2) |
 | none | zero | low | follows sensor 1 (5) | offset (1), the anchor |
+
+#### The newest calibration wins
+
+A zero and span count as being as new as the newer of the two points, and a
+differential as new as the newer of its low and high point. If the differential is
+newer than a sensor's own zero and span, that sensor follows the other one; the
+sensor calibrated last is the one followed. Redoing the zero or the span makes the
+sensor's own calibration the newest again.
+
+A point without a date counts as older than any point with one. Points have no
+date if they were stored by firmware from before 18 December 2026, or while the
+logger had no clock; the logger says so when that happens. `show_cal` lists the
+dates, as does the Coefficients tab of YedaCalibrator. They are stored to the
+minute. The calibration log on the SD card does not contain them.
 
 #### Calibration flags
 
@@ -426,7 +444,7 @@ fetched over WiFi with [`GET /api/at/<n>`](#the--lines-over-wifi).
 | Command | Reply |
 | --- | --- |
 | `calinfo` | `@info {"dev","ver","board","mac","utc","clock","avg","flags"}`: identity, the logger's clock as a UTC epoch (`null` if none), where that time came from, how many seconds a `cal` step averages (`calavg`), and `"flags":2` for the [calibration flags](#calibration-flags) as they are now |
-| `caljson` | `@cal {"open","pending","utc","q":[{"name","unit","zu","su","modes","n","s":[{"gain","offset","flag","ref_zero","sen_zero","ref_span","sen_span","ref_diff","sen_diff"}]}]}`: every quantity, its units (reading, zero and span reference), the steps it allows, its sensor count and per sensor the coefficients and every stored point at full precision |
+| `caljson` | `@cal {"open","pending","utc","q":[{"name","unit","zu","su","modes","n","t_low","t_high","s":[{"gain","offset","flag","ref_zero","sen_zero","ref_span","sen_span","ref_diff","sen_diff","t_zero","t_span"}]}]}`: every quantity, its units (reading, zero and span reference), the steps it allows, its sensor count and per sensor the coefficients and every stored point at full precision. The `t_` fields say when the points were measured, in epoch seconds, `null` without a date |
 | `calstat` | `@live {"open","pending","running","q","unit","utc","v":[{"s","raw","cal","flag"}]}`: session state and a fresh reading of every sensor of the selected quantity (`cal_select`) |
 | `calstat/all` | The same, with `"all":true` and a reading of every sensor of **every** quantity, each element naming its quantity: `{"q","s","raw","cal","flag"}`. About 14 sensor reads on a COSIME board |
 
@@ -435,6 +453,11 @@ example `calput/sen_co2_1_diff/412.5`; `nan` as the value clears it. It reaches
 every point `show_cal` lists, the differential ones included, needs a session,
 and answers `@put {"name","ok"}`. The calibrator app uses it to restore a backup
 after the filesystem has been flashed, which erases the stored calibration.
+
+Writing a value drops the date of its point. The date is a stored value too,
+`time_<quantity>_<sensor>_<zero|span>` in minutes since 2020-01-01 UTC, so write it
+after the values. For the differential the sensor number says which point is meant:
+`time_co2_0_diff` is the low one, `time_co2_1_diff` the high one.
 
 While a `cal` step measures, it prints `@sample {"q","s","i","n","v"}` for each
 reading: reading `i` of `n`. At the end it prints one `@step {"kind","q","s","point","ref","meas","n","ok","code","err","manual","utc"}`

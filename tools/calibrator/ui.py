@@ -81,6 +81,11 @@ def _fmt_offset(seconds: int) -> str:
     return f"{days} day{'s' if days != 1 else ''}"
 
 
+def _fmt_date(epoch: Optional[int]) -> str:
+    """A point's date in this PC's local time, to the minute (all the logger keeps)."""
+    return "" if not epoch else f"{datetime.fromtimestamp(epoch):%Y-%m-%d %H:%M}"
+
+
 class ManualEntryDialog(QDialog):
     """Certificate values: a reference and what the sensor read at it (the set command)."""
 
@@ -128,22 +133,24 @@ class ClearPointsDialog(QDialog):
                 if kind == "zero" or q.has_span:
                     ref, read = s.points.get(f"ref_{kind}"), s.points.get(f"sen_{kind}")
                     self._add((kind, s.sensor), f"Sensor {s.sensor} {kind}",
-                              f"reference {_fmt(ref)}, sensor read {_fmt(read)} {q.unit}",
+                              f"reference {_fmt(ref)}, sensor read {_fmt(read)} {q.unit}"
+                              + self._date(s.times.get(kind)),
                               ref is not None or read is not None)
         if q.has_diff:
             # One measurement of both sensors, so never cleared for one of them only
             def pair(key):
                 return " / ".join(_fmt(s.points.get(key)) or "–" for s in q.sensors)
             self._add(("diff", None), "Differential, both sensors",
-                      f"low {pair('ref_diff')}, high {pair('sen_diff')} {q.unit}",
+                      f"low {pair('ref_diff')}, high {pair('sen_diff')} {q.unit}"
+                      + self._date(max(q.t_low or 0, q.t_high or 0)),
                       any(s.points.get(k) is not None for s in q.sensors
                           for k in ("ref_diff", "sen_diff")))
         for b in self.boxes.values():
             lay.addWidget(b)
         note = QLabel(
-            ("A sensor without its own zero and span follows the other sensor through the "
-             "differential points, so calibrating one changes both. Clear the differential to "
-             "make them independent.\n\n" if q.has_diff else "")
+            ("A sensor follows the other one through the differential points if it has no own "
+             "zero and span, or if the differential is newer. Calibrating one then changes "
+             "both. Clear the differential to make them independent.\n\n" if q.has_diff else "")
             + "A sensor with no points left shows its raw value. Nothing is final until "
               "Save & close; Discard brings the stored points back.")
         note.setWordWrap(True)
@@ -154,6 +161,9 @@ class ClearPointsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         lay.addWidget(buttons)
         self._changed()
+
+    def _date(self, epoch: Optional[int]) -> str:
+        return f" ({_fmt_date(epoch) or 'no date'})" if self.q.dated else ""
 
     def _add(self, key: tuple, title: str, values: str, stored: bool):
         box = QCheckBox(f"{title}: {values}" if stored else f"{title}: nothing stored")
@@ -446,10 +456,11 @@ class MainWindow(QMainWindow):
         tabs.addTab(live, "Live")
 
         # --- coefficients
-        self.table = QTableWidget(0, 12)
+        self.table = QTableWidget(0, 16)
         self.table.setHorizontalHeaderLabels(
             ["Quantity", "Unit", "Sensor", "Gain", "Offset", "Calibration",
-             "Zero ref", "Zero read", "Span ref", "Span read", "Diff low", "Diff high"])
+             "Zero ref", "Zero read", "Span ref", "Span read", "Diff low", "Diff high",
+             "Zero done", "Span done", "Diff low done", "Diff high done"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         tabs.addTab(self.table, "Coefficients")
@@ -1186,7 +1197,7 @@ class MainWindow(QMainWindow):
             return
         s = self._s()
         if self._has_points(q, "zero", s) and not self._confirm_old(
-                q, f"sensor {s}'s stored {q.name} zero", self.zero_time.get((q.name, s))):
+                q, f"sensor {s}'s stored {q.name} zero", self._zero_done(q, s)):
             return
         self._begin_step(P.cmd_span(q.name, self._s(), ref), f"s{self._s()} span {ref:g}")
 
@@ -1195,7 +1206,7 @@ class MainWindow(QMainWindow):
         if not q:
             return
         if point == "high" and not self._confirm_old(
-                q, f"the stored {q.name} low point", self.diff_low_time.get(q.name)):
+                q, f"the stored {q.name} low point", self._low_done(q)):
             return
         self._begin_step(P.cmd_diff(q.name, point), f"diff {point}")
 
@@ -1209,16 +1220,24 @@ class MainWindow(QMainWindow):
         return any(s.sensor == sensor and s.points.get("ref_zero") is not None
                    and s.points.get("sen_zero") is not None for s in q.sensors)
 
+    # When a point was measured: seen here, or the date the logger keeps
+    def _zero_done(self, q: P.Quantity, sensor: int) -> Optional[float]:
+        stored = next((s.times.get("zero") for s in q.sensors if s.sensor == sensor), None)
+        return max(self.zero_time.get((q.name, sensor)) or 0, stored or 0) or None
+
+    def _low_done(self, q: P.Quantity) -> Optional[float]:
+        return max(self.diff_low_time.get(q.name) or 0, q.t_low or 0) or None
+
     def _confirm_old(self, q: P.Quantity, what: str, done_at: Optional[float]) -> bool:
         """The logger builds on a stored point however old it is. Ask first when it
-        is old, or from before this connection, so that its age is not known here.
+        is old or has no date.
         Temperature sensors hardly drift and never had a limit: not asked."""
         if q.name == "temperature":
             return True
         age = None if done_at is None else time.time() - done_at
         if age is not None and age <= P.OLD_POINT_S:
             return True
-        when = ("was not done since you connected, so its age is not known here" if age is None
+        when = ("has no date, so its age is not known" if age is None
                 else f"is {_fmt_offset(int(age))} old")
         if QMessageBox.question(
                 self, "Use the stored point?",
@@ -1347,28 +1366,35 @@ class MainWindow(QMainWindow):
             t0 = self.zero_time.get((q.name, self._s()))
             if t0 is not None and now - t0 < P.SPAN_MIN_S:
                 hints.append(f"Span: allowed in {P.SPAN_MIN_S - (now - t0):.0f} s (let the gas settle).")
-            elif t0 is not None:
-                hints.append(f"Span: allowed, zero done {_fmt_offset(int(now - t0))} ago.")
-            elif self._has_points(q, "zero", self._s()):
-                hints.append("Span: allowed, uses the zero stored earlier.")
+            elif t0 is not None or self._has_points(q, "zero", self._s()):
+                done = self._zero_done(q, self._s())
+                hints.append("Span: allowed, " + (
+                    f"zero done {_fmt_offset(int(now - done))} ago." if done
+                    else "uses the zero stored earlier."))
             else:
                 hints.append("Span: do the zero of this sensor first.")
         if q.has_diff:
             t0 = self.diff_low_time.get(q.name)
             if t0 is not None and now - t0 < P.DIFF_HIGH_MIN_S:
                 hints.append(f"Differential high: allowed in {P.DIFF_HIGH_MIN_S - (now - t0):.0f} s.")
-            elif t0 is not None:
-                hints.append(f"Differential high: allowed, low point done {_fmt_offset(int(now - t0))} ago.")
-            elif self._has_points(q, "low"):
-                hints.append("Differential high: allowed, uses the low point stored earlier.")
+            elif t0 is not None or self._has_points(q, "low"):
+                done = self._low_done(q)
+                hints.append("Differential high: allowed, " + (
+                    f"low point done {_fmt_offset(int(now - done))} ago." if done
+                    else "uses the low point stored earlier."))
             else:
                 hints.append("Differential: set the low point first.")
         if self._flag_scheme() >= 2 and len(q.sensors) == 2:
             for s, other in (q.sensors, q.sensors[::-1]):
                 if s.flag in (5, 6):
+                    newer = (", which are newer than its own zero and span"
+                             if all(s.points.get(k) is not None for k in P.POINT_KEYS[:4]) else "")
                     hints.append(f"Sensor {s.sensor} follows sensor {other.sensor} through the "
-                                 f"differential points: calibrating sensor {other.sensor} changes "
-                                 "both. Clear the differential to separate them.")
+                                 f"differential points{newer}: calibrating sensor {other.sensor} "
+                                 "changes both. Clear the differential to separate them.")
+            if all(s.flag == 2 for s in q.sensors) and self._has_points(q, "low"):
+                hints.append("The differential is not used: each sensor's own zero and span count, "
+                             "unless the differential is newer.")
         if not q.has_span:
             hints.append(f"{q.name} is offset-only: enter a reference reading and press Set offset.")
         self.hint_lbl.setText("\n".join(hints))
@@ -1415,6 +1441,8 @@ class MainWindow(QMainWindow):
         for r, (q, s) in enumerate(rows):
             vals = [q.name, q.unit, str(s.sensor), _fmt(s.gain), _fmt(s.offset),
                     f"{s.flag}: {P.flag_text(s.flag, self._flag_scheme())}"] + [_fmt(s.points.get(k)) for k in P.POINT_KEYS]
+            vals += [_fmt_date(t) for t in (s.times.get("zero"), s.times.get("span"),
+                                            q.t_low, q.t_high)]
             for c, v in enumerate(vals):
                 self.table.setItem(r, c, QTableWidgetItem(v))
 
