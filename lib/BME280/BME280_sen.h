@@ -40,6 +40,12 @@ class BME {
     float current_pressure = 0;
 
   private:
+    // Humidity without the library's clamp to 0-100 % (BME280_sen.cpp)
+    bool    _read_regs(uint8_t reg, uint8_t* buf, uint8_t len);
+    bool    _read_trim(void);
+    bool    _rh_exact(float& rh);
+    uint8_t _dig[32] = {0};
+    bool    _trim_ok = false;
     //Adafruit_BME280 _bme;
     BME280I2C _bme;
     int   i2c_bus_id = 1;

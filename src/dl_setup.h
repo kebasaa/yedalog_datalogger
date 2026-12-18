@@ -96,13 +96,6 @@ void h4setup(){
                                              // otherwise read "v"WS_VERSION as a
                                              // user-defined literal suffix
   boot_ms = millis();
-#if DL_BOARD_COSIME
-  // Keep the radio off until the WiFi button asks for it. _coreStart() consults
-  // this, and it is queued from a WiFi event that lands after h4setup() - "AP UP"
-  // has always printed below the init block, which is what makes here early
-  // enough. If that ordering ever changes, this needs to move before H4 starts.
-  h4wifi.apManual = true;
-#endif
 #if defined(ARDUINO_ARCH_ESP8266)
   boot_id = ESP.getChipId() ^ micros();
   sanitize_csv_text(ESP.getResetReason(), reset_reason_buf, sizeof(reset_reason_buf));
@@ -156,6 +149,7 @@ void h4setup(){
   h4p.addCmd("calinfo", 0, 0, calinfo_cmd);
   h4p.addCmd("caljson", 0, 0, caljson_cmd);
   h4p.addCmd("calstat", 0, 0, calstat_cmd);
+  h4p.addCmd("calavg", 0, 0, calavg_cmd);
   h4p.addCmd("calput", 0, 0, cal_put_cmd);
   // Start the clock by hand so the logger can record before it has a GPS fix.
   h4p.addCmd("settime", 0, 0, settime_cmd);
@@ -167,6 +161,7 @@ void h4setup(){
   h4p.addCmd("gpsnow", 0, 0, gpsnow_cmd);
   h4p.addCmd("gpsevery", 0, 0, gpsevery_cmd);
   h4p.addCmd("setlog", 0, 0, setlog_cmd);
+  h4p.addCmd("warmup", 0, 0, warmup_cmd);
   h4p.addCmd("sleep", 0, 0, sleep_cmd);
 #if DL_DEBUG_LOG
   h4p.addCmd("dbgdump", 0, 0, dbgdump_cmd);
@@ -428,6 +423,13 @@ Serial.print(F("- MicroSD:                  "));
     Serial.println(scd_sensors[i]->init() ? F("Success") : F("Failed"));
     scd_sensors[i]->enable_self_calibration(false); // don't calibrate, we want to do that manually
     scd_sensors[i]->set_interval(2);                // minimum every 2s
+#if USE_BME280
+    // Start measuring with the air pressure already set. It used to be sent only
+    // with every third sample, so the first ones read several percent low - and a
+    // logger that powers down between samples never got past the first.
+    for (size_t b = 0; b < BME_COUNT; ++b)
+      if (bme_buses[b] == scd_buses[i]) scd_sensors[i]->set_air_pressure(bme_sensors[b]->airP());
+#endif
   }
 #endif
 
@@ -689,6 +691,13 @@ Serial.print(F("- MicroSD:                  "));
     }
   });
 
+  // How long a calibration step averages (calavg), on every board
+  {
+    uint32_t avg = h4_gvExists(DL_GV_CAL_AVG) ? (uint32_t)h4_gvGetInt(DL_GV_CAL_AVG)
+                                              : DL_CAL_AVG_DEFAULT_S;
+    cal_avg_s = (avg < DL_CAL_AVG_MIN_S || avg > DL_CAL_AVG_MAX_S) ? DL_CAL_AVG_DEFAULT_S : avg;
+  }
+
   // Set up regular measurements
 #if DL_BOARD_COSIME
   // Runtime-settable on COSIME; MEASUREMENT_INTERVAL remains the default, so a
@@ -697,6 +706,9 @@ Serial.print(F("- MicroSD:                  "));
     uint32_t secs = h4_gvExists(DL_GV_LOG_SECS) ? (uint32_t)h4_gvGetInt(DL_GV_LOG_SECS)
                                                 : (uint32_t)MEASUREMENT_INTERVAL;
     if (secs < 1 || secs > 86400) secs = MEASUREMENT_INTERVAL;
+    // Before the interval: it decides whether that interval leaves time to sleep.
+    uint32_t warm = h4_gvExists(DL_GV_WARMUP) ? (uint32_t)h4_gvGetInt(DL_GV_WARMUP) : DL_WARMUP_DEFAULT_S;
+    warmup_s = warm < DL_WARMUP_MIN_S || warm > DL_WARMUP_MAX_S ? DL_WARMUP_DEFAULT_S : warm;
     dl_log_interval_apply(secs);
   }
   dl_gps_schedule_apply(h4_gvExists(DL_GV_GPS_HOURS) ? (uint32_t)h4_gvGetInt(DL_GV_GPS_HOURS)
@@ -803,16 +815,10 @@ Serial.print(F("- MicroSD:                  "));
   h4.every(MEASUREMENT_INTERVAL * 1000, processData);
 #endif
 
-  // Every minute, check all calibrations and fix if necessary. Skipped while a
-  // calibration is in progress: it would otherwise overwrite values in between
-  // the measuring and the storing step of a running calibration.
+  // Calibration coefficients are worked out from the stored points on every
+  // lookup (Cal::get_calibration_coefficients). Nothing derived is stored: a
+  // minute timer used to write derived points here, which then looked measured.
   #if USE_CAL
-  cal_fix_timer = h4.every(60 * 1000, [](){
-    if(calibration_running || cal.session_open()) return;
-    cal.open_session();
-    cal.fix_all_calibrations(quantities, numSensors);
-    cal.commit_session();
-  });
 
   // Latch the Calibration tab's live reading here rather than inside the HTTP
   // handler that reports it. measure_gas() blocks on I2C, and on a

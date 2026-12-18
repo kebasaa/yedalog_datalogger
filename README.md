@@ -34,7 +34,8 @@ in the field to a desktop browser, and follows your system's light or dark
 theme.
 
 For a full calibration with a live plot and a record kept on the PC, use
-**YedaCalibrator** over USB: download `YedaCalibrator-<version>-win64.zip` from
+**YedaCalibrator**, over USB or, on an ESP32-S3 logger, over its WiFi hotspot:
+download `YedaCalibrator-<version>-win64.zip` from
 the [releases](https://github.com/kebasaa/yedalog_datalogger/releases), unpack it
 anywhere and double-click `YedaCalibrator.exe`. See
 [`tools/calibrator/`](tools/calibrator/README.md).
@@ -46,6 +47,37 @@ anywhere and double-click `YedaCalibrator.exe`. See
 > ```bash
 > pio run -e d1_mini_pro -t upload -t uploadfs
 > ```
+
+### Firmware updates over WiFi
+
+An ESP32-S3 logger (COSIME) can take new firmware over WiFi as well as over USB.
+The first firmware with this has to go on over USB once. Then:
+
+1. Press the logger's WiFi button to start its hotspot.
+2. Join the PC to the hotspot. Its password is the protection: anyone on the
+   hotspot can update the firmware.
+3. Run:
+
+   ```bash
+   pio run -e esp32s3-devkitc-wifi -t upload
+   ```
+
+This builds the same firmware as `esp32s3-devkitc` and hands it to
+`scripts/wifi_upload.py`, which sends it to the logger on TCP port 3233. The
+logger checks it against its MD5 before switching to it, restarts, and then
+needs its clock set again, as after a USB upload; its radio starts off. It stops
+logging while it receives (about 30 s). A failed or interrupted update changes
+nothing: the old firmware keeps running.
+
+The PC connects to the logger and nothing connects back, so no firewall rule is
+needed. PlatformIO's usual WiFi upload (espota) works the other way round, and
+Windows Firewall blocks it on the hotspot, which Windows treats as a public
+network.
+
+On a network the logger has joined, add `--upload-port <its address>`. There,
+anyone on the same network can update it. The filesystem (`uploadfs`) goes over
+USB only. The ESP8266 boards update over USB only: they have too little memory
+to spare.
 
 GPS is connected directly to the I2C bus. Its reader is deliberately separate
 from the TCA9548A channels; do not pass the multiplexer to the GPS constructor
@@ -75,6 +107,11 @@ takes the same value through `PROJ_BAUD_RATE`):
 pio device monitor -e d1_mini_pro
 ```
 
+On the COSIME board, a USB cable plugged in while a sleeping logger is awake for
+a sample may get no serial port: the port does not survive the processor's light
+sleep. Unplug it and plug it in again. When a computer is already connected, the
+logger does not use light sleep.
+
 Type a command and press Enter. Parameters are separated by a forward slash,
 with no spaces:
 
@@ -99,7 +136,9 @@ including the built-in H4 ones described at the end of this section.
 | `cal_select` | 2–3 | no | Chooses which quantity and sensor the dashboard's live reading follows |
 | `calinfo`, `caljson`, `calstat` | none | no | Machine-readable replies for programs (see [below](#machine-readable-replies)) |
 | `calput` | 2 | yes | Writes one stored calibration point by name, for restoring a backup |
-| `power` | none | no | Shows whether the WiFi radio is off, awake or sleeping, and how much of the last 10 s the CPU was idle |
+| `power` | none | no | Shows whether the WiFi radio is off, awake or sleeping, the CPU clock, and how much of the last 10 s the CPU was idle |
+| `warmup` | 0–1 | no | Shows or sets how long after power-on a sleeping logger waits before it measures, so the CO₂ sensors can settle: 3–300 s, 60 s by default |
+| `calavg` | 0–1 | no | Shows or sets how long each `cal` step measures and averages, one reading a second: 5–300 s, 10 s by default. Kept across restarts |
 
 ### Calibration sessions
 
@@ -113,6 +152,8 @@ session and writes them once:
    row to `calibration_<date>.csv` on the SD card, stamped from the logger's
    clock (GPS, DS3231 or `settime`). With no clock set at all the values are
    still saved to flash, but the log line is skipped and the logger says so.
+   If the write to flash fails, the logger answers `Calibration NOT saved`, and
+   the session stays open with all its values, so `cal_stop` can be repeated.
 
 `cal_discard` ends the session and throws the collected values away, leaving
 what was previously stored untouched. `cal` and `set` refuse to run outside a
@@ -123,7 +164,10 @@ A session that is left open and untouched saves itself after the number of
 minutes set by `CALIBRATION_TIMEOUT_MINUTES` in `src/main.cpp` (30 by default,
 0 to disable), so a forgotten calibration is not lost. Values collected in an
 open session are used immediately for the logged data and are visible to
-`show_cal`, but a power cut before `cal_stop` loses them.
+`show_cal`, but a power cut or restart before `cal_stop` loses them: **save before
+unplugging the logger**. Saved values survive a power cut; they are read back at
+every start. A logger set to sleep between samples stays awake while a session is
+open.
 
 The stored calibration is also copied to the SD card, as `cal_backup_<ID>.dat`
 (`<ID>` is the end of the logger's MAC address). If the internal copy is missing
@@ -152,7 +196,7 @@ enabled in `src/main.cpp`:
 **Pressure is offset-only.** The air pressure cannot be stepped to a second known
 value, so there is no span or differential calibration for it:
 `cal/zero/pressure/<sensor>/<reference barometer reading in Pa>` sets an offset
-(flag 4). `cal/span/pressure` and `cal/diff/pressure` are refused, and
+(flag 1). `cal/span/pressure` and `cal/diff/pressure` are refused, and
 `cal/diff/all` leaves pressure out.
 
 Water vapour is the one quantity whose reference is not always in the unit the
@@ -176,8 +220,11 @@ valid range.
 ### `cal` — measure and calibrate
 
 Takes a reading from the sensor itself and stores it against a known reference.
-It averages 10 readings taken about one second apart, so it takes roughly ten
-seconds; the command returns immediately and the result appears afterwards.
+It averages one reading a second for 10 s, or for as long as `calavg/<seconds>`
+sets (5–300 s, kept across restarts); the command returns immediately and the
+result appears afterwards. At least half of the readings must be numbers, or the
+step is rejected. A longer period smooths out sensor noise, but the reference
+gas has to stay stable for all of it.
 
 ```
 cal/zero/<quantity>/<sensor>
@@ -203,17 +250,18 @@ cal/diff/co2/high           measure both CO2 sensors at the high concentration
 
 Timing rules the firmware enforces:
 
-- A `span` calibration must follow the `zero` **of the same sensor** by at least
-  10 seconds and no more than 2 hours, otherwise it is rejected and the reason is
-  printed. Temperature is exempt from the 2-hour limit. The times are counted
-  from power-on, so this works without a GPS fix; a reboot forgets them, and the
-  zero has to be redone.
-- `cal/diff/<quantity>/high` must follow the matching `low` by 10 to 600
-  seconds. After 600 seconds only a simple offset is applied instead of a full
-  linear correction, and the firmware says so.
+- A `span` calibration needs a stored `zero` **of the same sensor**, and
+  `cal/diff/<quantity>/high` needs a stored `low`; otherwise it is rejected and
+  the reason is printed. There is **no upper time limit**: a zero or low point from
+  days ago, or from before a power cut, still counts. If the sensor has drifted
+  since then, the result will be off, so redo the old point when in doubt.
+- Right after a `zero` or a `low`, the matching `span` or `high` has to wait at
+  least 10 seconds, so that the gas can be changed.
 - The differential high point must also differ from the low point by a minimum
   amount, or it is rejected as too close: 100 ppm for co2, 10 mmol/mol for o2,
-  2 mmol/mol for h2o, 5 °C for temperature.
+  2 mmol/mol for h2o, 5 °C for temperature. A rejected high point stores
+  nothing, so the low point still counts. An accepted low point clears the
+  previous high point, which belonged to another low point.
 - Each step ends with one summary line, for example
   `co2 s1 zero: ACCEPTED meas 401.2 ref 400` or
   `co2 s1 span: REJECTED (under 10 s since the zero - is the span gas stable?)`.
@@ -221,6 +269,80 @@ Timing rules the firmware enforces:
   type. It takes no sensor number.
 - Only one calibration runs at a time; a second one while the first is still
   measuring is ignored.
+
+### How the stored points become a calibration
+
+The logger stores only the points that were measured or entered: per sensor a
+zero and a span (reference and reading), and per quantity the two sensors'
+readings at the differential low and high points. Gain and offset are worked out
+from them on every reading, per quantity and sensor:
+
+1. **A sensor with its own zero and span** uses them: a line through both. Its
+   own complete points always win.
+2. **Otherwise, if there are differential points**, the sensor follows the other
+   sensor through them. The diff maps one sensor's reading onto the other's, so
+   both read the same wherever the diff points were taken. The other sensor, the
+   *anchor*, keeps its own calibration: its zero and span, else its one point as
+   an offset, else raw. The anchor is the sensor with more own points (zero and
+   span, then one point, then none); on a tie, sensor 0. A low point alone gives
+   an offset; low and high give a line. Either sensor can be the anchor: with
+   zero and span only on sensor 1, sensor 0 follows sensor 1.
+3. **Otherwise** one own point (a zero or a span) gives an offset, and none
+   leaves the sensor raw.
+
+So after a differential calibration both sensors agree, with or without a high
+point, and after zero or span steps on both sensors with the same gas, both read
+that gas's value. A sensor with only one own point defers to the diff: in that
+case its own point is kept but not used.
+
+| Sensor 0 own points | Sensor 1 own points | Diff points | Sensor 0 | Sensor 1 |
+| --- | --- | --- | --- | --- |
+| none | none | none | raw (0) | raw (0) |
+| zero | zero | none | offset (1) | offset (1) |
+| zero + span | zero + span | any | line (2) | line (2) |
+| none | none | low | raw (0) | follows sensor 0 (5) |
+| none | none | low + high | raw (0) | follows sensor 0 (6) |
+| zero + span | none | low + high | line (2) | follows sensor 0's calibration (6) |
+| none | zero + span | low + high | follows sensor 1's calibration (6) | line (2) |
+| zero | zero | low | offset (1), the anchor | follows sensor 0 (5), own zero unused |
+| zero | zero + span | low | follows sensor 1 (5) | line (2) |
+| none | zero | low | follows sensor 1 (5) | offset (1), the anchor |
+
+#### Calibration flags
+
+Every calibrated value in the data files has a `flag` column, also reported as
+`flag` by `caljson`, `calstat` and `/api/cal`. It is a set of bits:
+
+| Bit | Value | Meaning |
+| --- | --- | --- |
+| 0 | 1 | one point: an offset |
+| 1 | 2 | two points: a line (gain and offset) |
+| 2 | 4 | through the other sensor's differential points |
+
+which gives these flags:
+
+| Flag | Meaning |
+| --- | --- |
+| 0 | raw, no calibration |
+| 1 | the sensor's own zero or span: an offset |
+| 2 | the sensor's own zero and span: a line |
+| 5 | follows the other sensor through one diff point: an offset onto it |
+| 6 | follows the other sensor through the diff low and high points: a line onto it |
+
+A sensor with flag 5 or 6 is only as well calibrated as the sensor it follows:
+read that sensor's flag, in its own column, as well. -1 in `calstat` or on the
+Calibration tab means no reading at all.
+
+**Relative humidity** is computed from the calibrated temperature, pressure and
+h2o, so `bme_RH.flag` holds all three of their flags, one digit each in that
+order: `206` is temperature from its own zero and span, pressure raw, h2o
+following the other sensor through two diff points. It is always three digits;
+software that reads it as a number shows `006` as `6`.
+
+**Data written before this change** used other flags: -1 raw, 0 own zero and
+span, 1 differential plus an absolute offset, 2 differential only, 3 differential
+offset, 4 single-point offset, and the RH flag was the sum of the three. A
+logger with the new flags reports `"flags":2` in `calinfo`.
 
 ### `set` — enter values by hand
 
@@ -298,13 +420,15 @@ actually watching a value.
 For programs driving a calibration over USB, such as
 [`tools/calibrator`](tools/calibrator/README.md). Each command answers with one
 line `@<type> <JSON>`, so a program can pick it out of everything else the
-console prints. Missing values are `null`.
+console prints. Missing values are `null`. On an ESP32-S3 the same lines can be
+fetched over WiFi with [`GET /api/at/<n>`](#the--lines-over-wifi).
 
 | Command | Reply |
 | --- | --- |
-| `calinfo` | `@info {"dev","ver","board","mac","utc","clock"}`: identity, the logger's clock as a UTC epoch (`null` if none) and where that time came from |
+| `calinfo` | `@info {"dev","ver","board","mac","utc","clock","avg","flags"}`: identity, the logger's clock as a UTC epoch (`null` if none), where that time came from, how many seconds a `cal` step averages (`calavg`), and `"flags":2` for the [calibration flags](#calibration-flags) as they are now |
 | `caljson` | `@cal {"open","pending","utc","q":[{"name","unit","zu","su","modes","n","s":[{"gain","offset","flag","ref_zero","sen_zero","ref_span","sen_span","ref_diff","sen_diff"}]}]}`: every quantity, its units (reading, zero and span reference), the steps it allows, its sensor count and per sensor the coefficients and every stored point at full precision |
 | `calstat` | `@live {"open","pending","running","q","unit","utc","v":[{"s","raw","cal","flag"}]}`: session state and a fresh reading of every sensor of the selected quantity (`cal_select`) |
+| `calstat/all` | The same, with `"all":true` and a reading of every sensor of **every** quantity, each element naming its quantity: `{"q","s","raw","cal","flag"}`. About 14 sensor reads on a COSIME board |
 
 `calput/<stored name>/<value>` writes one stored point exactly as given, for
 example `calput/sen_co2_1_diff/412.5`; `nan` as the value clears it. It reaches
@@ -312,9 +436,10 @@ every point `show_cal` lists, the differential ones included, needs a session,
 and answers `@put {"name","ok"}`. The calibrator app uses it to restore a backup
 after the filesystem has been flashed, which erases the stored calibration.
 
-While a `cal` step measures, it prints `@sample {"q","s","i","v"}` for each of the
-ten readings. At the end it prints one `@step {"kind","q","s","point","ref","meas","ok","code","err","manual","utc"}`
-per sensor; `set` prints one too, with `"manual":true`. A step's `ref` is in
+While a `cal` step measures, it prints `@sample {"q","s","i","n","v"}` for each
+reading: reading `i` of `n`. At the end it prints one `@step {"kind","q","s","point","ref","meas","n","ok","code","err","manual","utc"}`
+per sensor, where `n` is how many readings `meas` averages; `set` prints one too,
+with `"manual":true` and `n` 0. A step's `ref` is in
 the quantity's own unit, so an h2o span reference appears already converted
 from the dew point.
 
@@ -337,7 +462,7 @@ wrong and is thrown away:
 ```
 cal_start
 cal/diff/co2/low               (both sensors at the low concentration)
-cal/diff/co2/high              (both sensors at the high concentration, 10-600 s later)
+cal/diff/co2/high              (both sensors at the high concentration, at least 10 s later)
 cal_discard                    (nothing is written; the old values remain)
 ```
 
@@ -383,12 +508,12 @@ The ones worth knowing:
 | --- | --- |
 | `help` | Lists every available command |
 | `h4/reboot` | Restarts the logger |
-| `h4/clear` | Erases all stored settings, **including every calibration** |
-| `h4/factory` | Factory reset; also erases every calibration |
+| `h4/clear` | Erases all stored settings, but not the calibration |
+| `h4/factory` | Factory reset; the calibration is kept here too |
 
-Both `h4/clear` and `h4/factory` delete the file the calibrations live in. Save
-anything you need first — `show_cal` prints the values, and every `cal_stop`
-appends them to `calibration_<date>.csv` on the SD card.
+The calibration lives in a file of its own, `/cal.dat`, which neither command
+touches. To erase it, use `cal_reset`. `show_cal` prints the values, and every
+`cal_stop` appends them to `calibration_<date>.csv` on the SD card.
 
 `h4/factory` is also the way back into access-point mode: it clears the stored
 Wi-Fi credentials, so the logger starts its own hotspot on the next boot.
@@ -397,7 +522,8 @@ Follow it with `h4/reboot`.
 ### Over HTTP
 
 Every command above is also reachable at `GET /rest/<command>/<parameters>`,
-protected by the same login as the dashboard:
+protected by the same login as the dashboard on a joined network (on the
+logger's own hotspot there is no login; the hotspot password is the protection):
 
 ```bash
 curl -u admin:datalogger http://<logger-address>/rest/show_cal
@@ -420,6 +546,30 @@ which are also handy for scripted monitoring:
 | `GET /api/events` | The same payload once a second, as a server-sent event stream |
 | `GET /api/cal` | Stored calibration coefficients, as JSON |
 | `GET /api/wifi/scan` | Networks the logger can see (access-point mode only) |
+| `GET /api/at/<n>` | The `@` lines and messages from line `<n>` on (ESP32-S3 only, see below) |
+
+#### The `@` lines over WiFi
+
+`/rest` returns only a command's messages, and only those printed while it runs.
+The [machine-readable `@` lines](#machine-readable-replies) go to USB, and a
+calibration step's results arrive seconds after its command has returned. So an
+ESP32-S3 logger also keeps its last 16 KB of `@` lines and messages, numbered, and
+serves them at `GET /api/at/<n>`, as plain text:
+
+```
+next 43 first 7 more 0
+41 @live {"open":false,...}
+42 Calibration steps now average 20 s
+```
+
+The first line gives the number the next line will get, the oldest line still
+kept, and whether the reply stopped early (`more 1`: ask again at once). Then come
+the lines numbered `<n>` and up, each after its number. A program sends commands
+to `/rest/<command>` and asks for `/api/at/<next>` about once a second. To start
+without old lines, ask for a number past the end (`/api/at/4294967295`): the
+reply carries only the first line. A `next` below the number asked for means the
+logger has restarted and numbers from 1 again; a `first` above it means lines
+were dropped before they were fetched. This is how YedaCalibrator works over WiFi.
 
 ## Prerequisites
 - Requires a GPS module for date, time and location

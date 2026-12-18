@@ -248,25 +248,28 @@ void processDataBuffered(void){
     csv_float(row, bme_p, 2);
     csv_float(row, bme_h2o, 2);
   #if USE_CAL
-    float rh_flag = 0;
+    // RH is worked out from the calibrated T, P and H2O, so its flag holds all
+    // three of theirs, one digit each in that order: 206 is T from its own zero
+    // and span, P raw, H2O through the other sensor's diff low and high points.
+    // Written with three digits, so a raw T still shows (006, not 6).
     cal_result = cal.calibrate_linear("temperature", i, bme_temp);
     float cal_temp = cal_result.calibratedValue;
+    int flag_t = cal_result.flag;
     csv_float(row, cal_temp, 2);
     csv_int(row, cal_result.flag);
-    rh_flag += cal_result.flag;
     cal_result = cal.calibrate_linear("pressure", i, bme_p);
     float cal_p = cal_result.calibratedValue;
+    int flag_p = cal_result.flag;
     csv_float(row, cal_p, 2);
     csv_int(row, cal_result.flag);
-    rh_flag += cal_result.flag;
     cal_result = cal.calibrate_linear("h2o", i, bme_h2o);
     float cal_h2o = cal_result.calibratedValue;
+    int flag_h2o = cal_result.flag;
     csv_float(row, cal_h2o, 2);
     csv_int(row, cal_result.flag);
-    rh_flag += cal_result.flag;
     float cal_rh = env.air_relative_humidity(cal_temp, cal_p, cal_h2o);
     csv_float(row, cal_rh, 2);
-    csv_float(row, rh_flag, 2);
+    csv_appendf(row, "%d%d%d,", flag_t, flag_p, flag_h2o);
   #else
     csv_float(row, bme_temp, 2);
     csv_float(row, bme_rh, 2);
@@ -289,7 +292,9 @@ void processDataBuffered(void){
     float scd_T   = scd_sensors[i]->airT();
     float scd_RH  = scd_sensors[i]->airRH();
     float scd_CO2 = scd_sensors[i]->airCO2();
-    bool err = isnan(scd_T) || isnan(scd_RH) || isnan(scd_CO2);
+    // A sensor that answers but has no reading yet is a missing value, not a bus
+    // error: counting it as one would trigger a bus recovery.
+    bool err = !scd_sensors[i]->is_present();
     count_sensor_value(scd_T, valid_sensor_value_count, missing_sensor_value_count);
     count_sensor_value(scd_RH, valid_sensor_value_count, missing_sensor_value_count);
     count_sensor_value(scd_CO2, valid_sensor_value_count, missing_sensor_value_count);

@@ -52,6 +52,12 @@ class SEN0465 {
     bool   is_present(void) const { return sensorPresent; }
 	
   private:
+    // One reading, checked; false instead of the library's 0 (SEN0465.cpp)
+    bool    _read_o2(float& pct);
+    bool    _query(uint8_t command, uint8_t b[9]);
+    TwoWire* _wire;
+    uint8_t _addr = 0x74;               // the library's default, which sen uses
+    uint8_t _decimals = 0xFF;           // as last reported by the module
     DFRobot_GAS_I2C sen;
     bool sensorPresent = false;
     int  error_status = 0;

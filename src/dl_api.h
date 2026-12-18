@@ -308,17 +308,17 @@ static void dl_close_when_drained(H4AW_HTTPHandler* h, uint32_t ceiling_ms = DL_
 //  instead of living inside it. Content-Length is known up front, so no chunked
 //  framing is needed - these are just successive writes to the same stream.
 // ---------------------------------------------------------------------------
-static void dl_send_json(H4AW_HTTPHandler* h, const char* body, size_t len){
+static void dl_send_body(H4AW_HTTPHandler* h, const char* type, const char* body, size_t len){
   auto* cli = h->client();
   if(!cli) return;
-  char hdr[160];
+  char hdr[180];
   int n = snprintf(hdr, sizeof(hdr),
                    "HTTP/1.1 200 OK\r\n"
-                   "Content-Type: application/json\r\n"
+                   "Content-Type: %s\r\n"
                    "Content-Length: %u\r\n"
                    "Connection: close\r\n"
                    "Cache-Control: no-store\r\n\r\n",
-                   (unsigned)len);
+                   type, (unsigned)len);
   if(n <= 0) return;
   cli->TX((const uint8_t*)hdr, (size_t)n);
   for(size_t off = 0; off < len; off += DL_CHUNK){
@@ -326,6 +326,10 @@ static void dl_send_json(H4AW_HTTPHandler* h, const char* body, size_t len){
     if(take > DL_CHUNK) take = DL_CHUNK;
     cli->TX((const uint8_t*)body + off, take);
   }
+}
+
+static void dl_send_json(H4AW_HTTPHandler* h, const char* body, size_t len){
+  dl_send_body(h, "application/json", body, len);
 }
 
 // ---------------------------------------------------------------------------
@@ -768,7 +772,7 @@ size_t dl_status_json(){
   p += snprintf(b + p, N - p, ",\"sched\":{\"log\":%lu,\"gpsh\":%lu,\"alwayson\":%s,\"gpswin\":%s,\"sleep\":%s,\"woke\":\"%s\",\"setup\":%s}",
     (unsigned long)log_interval_s,
     (unsigned long)(h4_gvExists(DL_GV_GPS_HOURS) ? h4_gvGetInt(DL_GV_GPS_HOURS) : (int)DL_GPS_HOURS_DEFAULT),
-    log_interval_s < DL_ALWAYS_ON_BELOW_S ? "true" : "false",
+    log_interval_s < dl_always_on_below_s() ? "true" : "false",
     gps_window_open ? "true" : "false",
     duty_sleep_enabled ? "true" : "false",
     woke_on_alarm ? "alarm" : "button",
@@ -1028,6 +1032,8 @@ uint32_t calinfo_cmd(std::vector<std::string> vs) {
   j.str("mac", dl_station_mac().c_str());
   dl_at_utc(j);
   j.str("clock", boot_time_source_buf);
+  j.i("avg", (long)cal_avg_s);      // seconds a calibration step averages (calavg)
+  j.i("flags", 2);                  // calibration flags are the bit set of Cal::CAL_*; absent: the old -1..4
   j.end();
   return H4_CMD_OK;
 }
@@ -1040,26 +1046,26 @@ uint32_t caljson_cmd(std::vector<std::string> vs) {
   j.b("open", cal.session_open());
   j.i("pending", (long)cal.pending_count());
   dl_at_utc(j);
-  j.key("q"); Serial.print('[');
+  j.key("q"); dl_at_out.print('[');
   for(size_t i = 0; i < quantities.size(); i++){
     const String& gas = quantities[i];
     const DlQtyInfo& qi = dl_qty(gas);
-    if(i) Serial.print(',');
+    if(i) dl_at_out.print(',');
     DlAt q;
     q.str("name", gas.c_str());
     q.str("unit", qi.unit); q.str("zu", qi.zero_ref); q.str("su", qi.span_ref);
     q.key("modes");
-    Serial.print('[');
+    dl_at_out.print('[');
     bool any = false;
-    if(qi.modes & DL_CAL_ZERO){ Serial.print("\"zero\""); any = true; }
-    if(qi.modes & DL_CAL_SPAN){ Serial.print(any ? ",\"span\"" : "\"span\""); any = true; }
-    if(qi.modes & DL_CAL_DIFF){ Serial.print(any ? ",\"diff\"" : "\"diff\""); }
-    Serial.print(']');
+    if(qi.modes & DL_CAL_ZERO){ dl_at_out.print("\"zero\""); any = true; }
+    if(qi.modes & DL_CAL_SPAN){ dl_at_out.print(any ? ",\"span\"" : "\"span\""); any = true; }
+    if(qi.modes & DL_CAL_DIFF){ dl_at_out.print(any ? ",\"diff\"" : "\"diff\""); }
+    dl_at_out.print(']');
     int n = dl_sensor_count(gas);
     q.i("n", n);
-    q.key("s"); Serial.print('[');
+    q.key("s"); dl_at_out.print('[');
     for(int s = 0; s < n; s++){
-      if(s) Serial.print(',');
+      if(s) dl_at_out.print(',');
       Cal::CalibrationCoeffs c = cal.get_calibration_coefficients(gas, s);
       DlAt e;
       e.num("gain", c.gain); e.num("offset", c.offset); e.i("flag", c.flag);
@@ -1072,19 +1078,61 @@ uint32_t caljson_cmd(std::vector<std::string> vs) {
       }
       e.end();
     }
-    Serial.print(']');
+    dl_at_out.print(']');
     q.end();
   }
-  Serial.print(']');
+  dl_at_out.print(']');
   j.end();
   return H4_CMD_OK;
 }
 
+// One raw/calibrated reading of one sensor, as an element of calstat's "v" list.
+// With the quantity named when the list holds more than one quantity.
+static void dl_at_live_reading(const String& gas, int s, bool named){
+  float raw = measure_gas(gas, s);
+  Cal::CalibrationResult cr = cal.calibrate_linear(gas, s, raw);
+  DlAt e;
+  if(named) e.str("q", gas.c_str());
+  e.i("s", s); e.num("raw", raw); e.num("cal", cr.calibratedValue); e.i("flag", cr.flag);
+  e.end();
+}
+
 // calstat - session state plus a fresh reading of every sensor of the selected
-// quantity (cal_select), raw and calibrated. Measured here, on request: this is
-// for a cable, not for a web request handler that must never block on I2C.
+// quantity (cal_select), raw and calibrated. calstat/all reads every sensor of
+// every quantity instead, each element naming its quantity ("q"), so the
+// calibrator can follow them all and switch between them without a gap.
+// Measured here, on request: this is for a cable, not for a web request handler
+// that must never block on I2C. "all" is about 14 bus transactions on a COSIME.
 uint32_t calstat_cmd(std::vector<std::string> vs) {
-  (void)vs;
+  if(vs.size() > 1 || (vs.size() == 1 && vs[0] != "all")){
+    dl_notify("calstat takes nothing, or all");
+    return H4_CMD_PAYLOAD_FORMAT;
+  }
+  if(vs.size() == 1){
+    DlAt j("live");
+    j.b("open", cal.session_open());
+    j.i("pending", (long)cal.pending_count());
+    j.b("running", calibration_running);
+    const DlQtyInfo& qi = dl_qty(currentGas);
+    j.str("q", (qi.modes && dl_cal_live()) ? currentGas.c_str() : nullptr);
+    j.str("unit", qi.unit);
+    j.b("all", true);
+    dl_at_utc(j);
+    j.key("v"); dl_at_out.print('[');
+    bool first = true;
+    for(const String& gas : quantities){
+      if(!dl_qty(gas).modes) continue;
+      int n = dl_sensor_count(gas);
+      for(int s = 0; s < n; s++){
+        if(!first) dl_at_out.print(',');
+        first = false;
+        dl_at_live_reading(gas, s, true);
+      }
+    }
+    dl_at_out.print(']');
+    j.end();
+    return H4_CMD_OK;
+  }
   DlAt j("live");
   j.b("open", cal.session_open());
   j.i("pending", (long)cal.pending_count());
@@ -1094,19 +1142,15 @@ uint32_t calstat_cmd(std::vector<std::string> vs) {
   j.str("q", selected ? currentGas.c_str() : nullptr);
   j.str("unit", qi.unit);
   dl_at_utc(j);
-  j.key("v"); Serial.print('[');
+  j.key("v"); dl_at_out.print('[');
   if(selected){
     int n = dl_sensor_count(currentGas);
     for(int s = 0; s < n; s++){
-      if(s) Serial.print(',');
-      float raw = measure_gas(currentGas, s);
-      Cal::CalibrationResult cr = cal.calibrate_linear(currentGas, s, raw);
-      DlAt e;
-      e.i("s", s); e.num("raw", raw); e.num("cal", cr.calibratedValue); e.i("flag", cr.flag);
-      e.end();
+      if(s) dl_at_out.print(',');
+      dl_at_live_reading(currentGas, s, false);
     }
   }
-  Serial.print(']');
+  dl_at_out.print(']');
   j.end();
   return H4_CMD_OK;
 }
@@ -1340,6 +1384,185 @@ static void dl_wifi_connect(H4AW_HTTPHandler* h){
 //  (from _gotIP and again from _startAP), so anything registered once at setup
 //  would vanish on the first WiFi transition.
 // ---------------------------------------------------------------------------
+#if DL_AT_LOG_BYTES
+// ---------------------------------------------------------------------------
+//  GET /api/at/<n> - the '@' lines and messages over WiFi
+//
+//  For tools/calibrator on the hotspot: what it would read from the USB port.
+//  Commands go in through /rest/<command> as from the web page; their '@'
+//  replies, and those of calibration steps seconds later, are fetched here.
+//
+//    next 42 first 7 more 0
+//    40 @live {"open":false,...}
+//    41 Calibration steps now average 20 s
+//
+//  The first line says which number the next line will get, the oldest still
+//  kept, and whether this reply stopped early (ask again at once). Then the
+//  lines numbered <n> and up, each after its number. Ask for a number past
+//  `next` to learn where the log stands without being sent anything; a `next`
+//  below what was asked for means the logger has restarted.
+// ---------------------------------------------------------------------------
+#define DL_AT_REPLY_MAX 2800     // about one TCP send buffer
+
+static void dl_send_at_log(H4AW_HTTPHandler* h){
+  std::string url = h->url();
+  const char* slash = strrchr(url.c_str(), '/');
+  uint32_t from = (slash && isdigit((unsigned char)slash[1])) ? strtoul(slash + 1, nullptr, 10) : 0;
+  std::string lines;
+  uint32_t upto = (from >= dl_at_log.next) ? dl_at_log.next
+                                           : dl_at_log.collect(from, lines, DL_AT_REPLY_MAX);
+  char head[64];
+  int n = snprintf(head, sizeof(head), "next %lu first %lu more %d\n",
+                   (unsigned long)upto, (unsigned long)dl_at_log.first,
+                   upto < dl_at_log.next ? 1 : 0);
+  std::string body(head, (size_t)n);
+  body += lines;
+  dl_send_body(h, "text/plain", body.data(), body.size());
+  dl_close_soon(h, body.size() > DL_AT_REPLY_MAX ? 1500 : DL_CLOSE_SMALL_MS);
+}
+#endif
+
+#if defined(ARDUINO_ARCH_ESP32)
+// ---------------------------------------------------------------------------
+//  Firmware updates over WiFi, pushed from the PC
+//
+//  The PC connects to TCP port DL_FW_PORT and sends the firmware; nothing
+//  connects back to the PC. That is the point: espota (ArduinoOTA) has the
+//  logger connect back to the PC to fetch the image, and Windows Firewall
+//  blocks that on the hotspot, which Windows counts as a public network.
+//  Measured on 17 December 2026: invitation answered, then "error 2" (connect)
+//  on the logger and "No response from device" on the PC.
+//
+//  The PC side is scripts/wifi_upload.py, run by
+//      pio run -e esp32s3-devkitc-wifi -t upload
+//
+//  Protocol, one connection per update:
+//      PC:     "YEDAFW1 <size> <md5 as 32 hex digits>\n"
+//      logger: "OK\n", or "ERR <reason>\n" and closes
+//      PC:     <size> bytes of firmware.bin
+//      logger: "DONE\n" and restarts 0.5 s later, or "ERR <reason>\n"
+//  The image goes into the other app slot and is checked against the MD5
+//  before the logger switches to it; anything short of DONE leaves the
+//  running firmware in place.
+//
+//  No password: on the hotspot its password is the protection, as the user
+//  decided. On a joined network anyone on that network can update it.
+//
+//  The receive runs to the end inside one H4 callback, about 30 s for 2 MB,
+//  so logging pauses meanwhile; the logger restarts right after anyway.
+// ---------------------------------------------------------------------------
+#include <Update.h>
+#include <MD5Builder.h>
+#define DL_FW_PORT        3233
+#define DL_FW_IDLE_MS    10000     // give up when no data arrives for this long
+
+static NetworkServer* dl_fw_server = nullptr;
+static H4_TIMER       dl_fw_timer  = nullptr;
+
+static void dl_fw_say(const char* msg){
+  Serial.println(msg);
+#if DL_AT_LOG_BYTES
+  dl_at_log.add(msg, strlen(msg));
+#endif
+}
+
+// Reads one '\n'-ended line of at most n-1 characters, or fails after the
+// idle timeout.
+static bool dl_fw_line(NetworkClient& c, char* buf, size_t n){
+  size_t len = 0;
+  uint32_t last = millis();
+  while(c.connected() && millis() - last < DL_FW_IDLE_MS){
+    int ch = c.read();
+    if(ch < 0){ delay(2); continue; }
+    last = millis();
+    if(ch == '\n'){ buf[len] = 0; return true; }
+    if(ch != '\r' && len < n - 1) buf[len++] = (char)ch;
+  }
+  return false;
+}
+
+static void dl_fw_receive(NetworkClient& c){
+  char line[96];
+  if(!dl_fw_line(c, line, sizeof(line))){ c.print("ERR no header\n"); return; }
+  unsigned long size = 0;
+  char md5[40] = "";
+  if(sscanf(line, "YEDAFW1 %lu %39s", &size, md5) != 2 || strlen(md5) != 32 || size == 0){
+    c.print("ERR bad header\n");
+    return;
+  }
+  if(!Update.begin(size, U_FLASH)){
+    c.printf("ERR %s\n", Update.errorString());
+    return;
+  }
+  Update.setMD5(md5);
+  char msg[96];
+  snprintf(msg, sizeof(msg), "Firmware update over WiFi: receiving %lu bytes - the logger restarts when done", size);
+  dl_fw_say(msg);
+  c.print("OK\n");
+
+  static uint8_t buf[4096];
+  unsigned long got = 0;
+  uint32_t last = millis();
+  while(got < size){
+    int avail = c.available();
+    if(avail <= 0){
+      if(!c.connected() || millis() - last > DL_FW_IDLE_MS) break;
+      delay(2);
+      continue;
+    }
+    size_t want = size - got;
+    if(want > sizeof(buf)) want = sizeof(buf);
+    if((size_t)avail < want) want = (size_t)avail;
+    int n = c.read(buf, want);
+    if(n <= 0) continue;
+    if(Update.write(buf, (size_t)n) != (size_t)n) break;
+    got += (unsigned long)n;
+    last = millis();
+  }
+  if(got < size){
+    Update.abort();
+    snprintf(msg, sizeof(msg), "Firmware update over WiFi failed: %lu of %lu bytes (%s)",
+             got, size, Update.hasError() ? Update.errorString() : "connection lost");
+    dl_fw_say(msg);
+    c.printf("ERR %s\n", msg);
+    return;
+  }
+  if(!Update.end()){
+    snprintf(msg, sizeof(msg), "Firmware update over WiFi failed: %s", Update.errorString());
+    dl_fw_say(msg);
+    c.printf("ERR %s\n", msg);
+    return;
+  }
+  dl_fw_say("Firmware update over WiFi: done, restarting");
+  c.print("DONE\n");
+  c.flush();
+  delay(300);
+  c.stop();
+  h4.once(500, [](){ ESP.restart(); });
+}
+
+// Called at every web server start (radio on). The poll stops itself once the
+// radio is off, so it does not keep waking a logger that is saving power.
+static void dl_fw_begin(){
+  if(!dl_fw_server){
+    dl_fw_server = new NetworkServer(DL_FW_PORT);
+    dl_fw_server->begin();
+  }
+  if(!dl_fw_timer) dl_fw_timer = h4.every(250, [](){
+    if(WiFi.getMode() == WIFI_OFF){
+      h4.cancel(dl_fw_timer);
+      dl_fw_timer = nullptr;
+      return;
+    }
+    NetworkClient c = dl_fw_server->accept();
+    if(!c) return;
+    c.setTimeout(DL_FW_IDLE_MS / 1000);
+    dl_fw_receive(c);
+    c.stop();
+  });
+}
+#endif
+
 void dl_register_api(){
   // Logo.gif is the only image we still ship; without this the library's MIME
   // table falls back to text/plain and the browser refuses to render it.
@@ -1412,6 +1635,12 @@ void dl_register_api(){
   h4wifi.on("/api/wifi/scan", HTTP_GET,  dl_send_scan_json);   // report only
   h4wifi.on("/api/wifi/scan", HTTP_POST, dl_start_scan);       // begin a sweep
   h4wifi.on("/api/wifi/connect", HTTP_POST, dl_wifi_connect);
+#if DL_AT_LOG_BYTES
+  h4wifi.on("/api/at", HTTP_GET, dl_send_at_log);              // "/api/at/<n>": prefix match
+#endif
+#if defined(ARDUINO_ARCH_ESP32)
+  dl_fw_begin();
+#endif
 
   // No /api/events handler and no push timer: see the note above dl_toast(). The
   // client polls /api/status instead, and server-initiated messages ride along

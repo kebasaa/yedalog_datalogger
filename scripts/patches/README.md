@@ -96,6 +96,16 @@ These came from the smart_seat project, which uses the same pinned versions:
 | `server_creat_time` | H4AsyncTCP | Accepted connections get a `_creatTime` too (it stayed 0), so the delayed close after a reply can no longer close a newer connection at the same address. |
 | `ap_fallback_ms` | H4Plugins | One hotspot-fallback timer per outage, not one per failed join. The delay is `H4P_AP_FALLBACK_MS`, 30 s unless set. |
 
+## Radio off until the WiFi button
+
+| Marker | Library | What it does |
+| --- | --- | --- |
+| `ap_manual_radio_off` | H4Plugins | On ESP32, `svcUp()` returns at once when `apManual` is set and no network is saved. It used to keep trying to join the placeholder network `h4`, so the radio never switched off on COSIME. A saved network is still joined. |
+
+`apManual` has to be set before H4 starts its services, which happens before
+`h4setup()`. The firmware sets it where it declares `h4wifi`, in
+`src/dl_objects.h`.
+
 ## Task order after a cancel
 
 `cancel_keeps_order` (H4): `endK()` and `endF()` set a queued task's due time to 0

@@ -107,7 +107,7 @@ index a13b9e9..1f96013 100644
      sort(unsorted.begin(),unsorted.end());
      for(auto const& s:unsorted) { reply(CSTR(s)); }
 diff --git a/src/H4P_WiFi.cpp b/src/H4P_WiFi.cpp
-index 2a591ac..53f9ae1 100644
+index 2a591ac..6879d19 100644
 --- a/src/H4P_WiFi.cpp
 +++ b/src/H4P_WiFi.cpp
 @@ -15,6 +15,13 @@ Contact Email: TBD
@@ -145,7 +145,20 @@ index 2a591ac..53f9ae1 100644
  	WiFi.setAutoReconnect(true);
  #if ESP_ARDUINO_VERSION_MAJOR < 3
      WiFi.setAutoConnect(true);
-@@ -207,8 +217,64 @@ void H4P_WiFi::_checkStatus()
+@@ -89,6 +99,12 @@ void H4P_WiFi::HAL_WIFI_startSTA(){
+ }
+ 
+ void H4P_WiFi::svcUp(){ 
++#if H4P_USE_WIFI_AP
++    // H4HARDEN:ap_manual_radio_off With apManual set and no network saved, this
++    // went on trying to join the placeholder network: the radio never switched
++    // off. A saved network is still joined.
++    if(apManual && _cannotConnectSTA()) return;
++#endif
+     _signalBad();
+     if (WiFi.SSID().isEmpty() || WiFi.SSID().equals(h4Tag()))
+         WiFi.begin(CSTR(h4p[ssidTag()]), CSTR(h4p[pskTag()]));
+@@ -207,8 +223,64 @@ void H4P_WiFi::_checkStatus()
  
  }
  #endif
@@ -210,7 +223,7 @@ index 2a591ac..53f9ae1 100644
      if(!_dns53){
          if(_cannotConnectSTA()) _startAP();
          else HAL_WIFI_startSTA();
-@@ -273,10 +339,22 @@ void H4P_WiFi::_defaultSync(const std::string& svc,const std::string& msg) {
+@@ -273,10 +345,22 @@ void H4P_WiFi::_defaultSync(const std::string& svc,const std::string& msg) {
  void H4P_WiFi::_gotIP(){
      _signalOff();
      _connected = true;
@@ -233,7 +246,7 @@ index 2a591ac..53f9ae1 100644
  
      h4p[ipTag()]=WiFi.localIP().toString().c_str();
      h4p[ssidTag()]=CSTR(WiFi.SSID());
-@@ -377,8 +455,57 @@ void H4P_WiFi::_init(){
+@@ -377,8 +461,57 @@ void H4P_WiFi::_init(){
  
  void H4P_WiFi::_lostIP(){
      h4.cancelSingleton(H4P_TRID_HOTA);
@@ -292,7 +305,7 @@ index 2a591ac..53f9ae1 100644
      if (_connected) {
          _connected = false;
  #if H4P_BLE_AVAILABLE
-@@ -395,13 +522,130 @@ uint32_t H4P_WiFi::_msg(std::vector<std::string> vs){
+@@ -395,13 +528,130 @@ uint32_t H4P_WiFi::_msg(std::vector<std::string> vs){
  }
  
  void H4P_WiFi::_rest(H4AW_HTTPHandler* handler){
@@ -424,7 +437,7 @@ index 2a591ac..53f9ae1 100644
  	},nullptr,H4P_TRID_REST);
  }
  
-@@ -410,16 +654,78 @@ std::string H4P_WiFi::_execute(const std::string &msg)
+@@ -410,16 +660,78 @@ std::string H4P_WiFi::_execute(const std::string &msg)
      std::string err="";
      uint32_t res=h4puncheckedcall<H4P_SerialCmd>(cmdTag())->_simulatePayload(msg,wifiTag());
      err=h4pGetErrorMessage(res);
@@ -506,7 +519,7 @@ index 2a591ac..53f9ae1 100644
  	return j;
  }
  
-@@ -468,8 +774,109 @@ void H4P_WiFi::_signalBad(){
+@@ -468,8 +780,109 @@ void H4P_WiFi::_signalBad(){
  
  void H4P_WiFi::_startWebserver(){
  	reset();
@@ -617,7 +630,7 @@ index 2a591ac..53f9ae1 100644
      _ws=new H4AW_HTTPHandlerWS("/ws");
      _ws->onOpen([this](H4AW_WebsocketClient* skt){
          h4.queueFunction([skt, this]{ 
-@@ -522,16 +929,37 @@ void H4P_WiFi::_startWebserver(){
+@@ -522,16 +935,37 @@ void H4P_WiFi::_startWebserver(){
      _ws->onTextMessage([this](H4AW_WebsocketClient* skt,const std::string& msg)
      {
          XLOG("onTextMessage %s", msg.c_str());
@@ -656,7 +669,7 @@ index 2a591ac..53f9ae1 100644
  
  	on("/rest",HTTP_GET,[this](H4AW_HTTPHandler* handler){ _rest(handler); });
  
-@@ -582,7 +1010,10 @@ void H4P_WiFi::change(std::string ssid,std::string psk){ // add device / name?
+@@ -582,7 +1016,10 @@ void H4P_WiFi::change(std::string ssid,std::string psk){ // add device / name?
      h4p[pskTag()]=psk;
      h4p[ssidTag()]=ssid;
      _restart();

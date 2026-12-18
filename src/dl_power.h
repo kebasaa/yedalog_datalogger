@@ -24,10 +24,21 @@
 //  In hotspot mode the radio cannot sleep - it has to be listening for phones -
 //  so there only the CPU part applies.
 //
-//  Not used: light sleep (stops the timers and USB) and a lower CPU clock.
+//  Two more on the ESP32:
+//
+//  - The clock. 80 MHz while WiFi is off, 240 MHz while it is on. Nothing the
+//    logger does between samples needs more, and the idle current is lower.
+//
+//  - The warm-up. A duty-cycled COSIME wakes a minute before it measures, so that
+//    the CO2 sensors can settle. Only they need to be on for that, so the CPU
+//    goes into light sleep until the sample is due. Only on an alarm wake: a
+//    button wake means somebody is standing there. The WiFi button ends it, and
+//    it does not happen with a computer on USB, whose connection it would drop.
 //
 //  Rollback, one rebuild each: -DDL_POWER_IDLE_MS=0 keeps the CPU busy as
-//  before; -DDL_POWER_AWAKE_MS=UINT32_MAX keeps the radio awake.
+//  before; -DDL_POWER_AWAKE_MS=UINT32_MAX keeps the radio awake;
+//  -DDL_POWER_SLOW_CPU=0 keeps 240 MHz; -DDL_POWER_NAP=0 stays awake during the
+//  warm-up.
 // ============================================================================
 #ifndef DL_POWER_IDLE_MS
 #define DL_POWER_IDLE_MS  5          // longest wait for the next H4 task
@@ -35,6 +46,28 @@
 #ifndef DL_POWER_AWAKE_MS
 #define DL_POWER_AWAKE_MS 30000UL    // radio awake this long after a connection
 #endif
+
+#ifndef DL_POWER_SLOW_CPU
+#define DL_POWER_SLOW_CPU 1
+#endif
+#ifndef DL_POWER_NAP
+#define DL_POWER_NAP 1
+#endif
+
+#if DL_BOARD_COSIME && DL_POWER_NAP
+#include <esp_sleep.h>
+#include <driver/gpio.h>
+#endif
+
+// 80 MHz is the slowest clock the radio and the peripherals run at unchanged.
+void dl_power_cpu(bool fast){
+#if defined(ARDUINO_ARCH_ESP32) && DL_POWER_SLOW_CPU
+  uint32_t mhz = fast ? 240 : 80;
+  if(getCpuFrequencyMhz() != mhz) setCpuFrequencyMhz(mhz);
+#else
+  (void)fast;
+#endif
+}
 
 #if defined(ARDUINO_ARCH_ESP8266) || defined(ARDUINO_ARCH_ESP32)
 
@@ -66,6 +99,44 @@ static void dl_power_radio(bool sleep){
 
 static bool dl_power_quiet(){ return (uint32_t)(millis() - dl_power_used_ms) >= DL_POWER_AWAKE_MS; }
 
+#if DL_BOARD_COSIME && DL_POWER_NAP
+// Sleep until shortly before the sample is due. The sensors stay powered.
+static void dl_power_nap(){
+  static bool done = false;              // one nap per wake
+  if(done || !duty_first_sample_at || !duty_sleep_enabled || !woke_on_alarm) return;
+  if(gps_window_open || WiFi.getMode() != WIFI_OFF || HWCDC::isPlugged()) return;
+  int32_t left = (int32_t)(duty_first_sample_at - millis()) - 100;
+  if(left < 500 || digitalRead(DL_PIN_BUTTON) == LOW) return;
+  done = true;
+
+  // GPIO3 keeps the board powered and the other two switch the GPS supplies, so
+  // none of them may change while the CPU is off.
+  static const gpio_num_t hold[] = { (gpio_num_t)DL_PIN_LATCH, (gpio_num_t)DL_PIN_GPS_PWR,
+                                     (gpio_num_t)DL_PIN_GPS2_PWR };
+  for(gpio_num_t p: hold) gpio_hold_en(p);
+  gpio_wakeup_enable((gpio_num_t)DL_PIN_BUTTON, GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_sleep_enable_timer_wakeup((uint64_t)left * 1000ULL);
+
+  // The USB port does not survive light sleep. A cable plugged in during the
+  // nap or the rest of this wake gets no port until the next power cycle; four
+  // ways of restarting the port from the firmware were tried and none worked.
+  // On battery the board switches itself off after the sample anyway, so the
+  // next wake starts with a working port.
+  Serial.flush();
+
+  uint32_t t0 = millis();
+  esp_light_sleep_start();
+  dl_nap_ms = millis() - t0;
+  dl_power_idle_us += dl_nap_ms * 1000UL;
+
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  gpio_wakeup_disable((gpio_num_t)DL_PIN_BUTTON);
+  // Without this dl_power_off() could not let go of the latch.
+  for(gpio_num_t p: hold) gpio_hold_dis(p);
+}
+#endif
+
 // Called by H4::loop() after each pass.
 void h4UserLoop(){
   // Somebody is connected: radio awake now rather than at the next tick, and no
@@ -81,6 +152,10 @@ void h4UserLoop(){
   // would cut the console to ~200 characters a second and overflow the receive
   // buffer on the calibrator's command bursts.
   if(Serial.available()) return;
+
+#if DL_BOARD_COSIME && DL_POWER_NAP
+  dl_power_nap();
+#endif
 
   uint64_t now = millis64();
   uint64_t due = now + DL_POWER_IDLE_MS;
@@ -100,6 +175,7 @@ void dl_power_begin(){
   dl_power_win_us  = micros();
   h4.every(1000, [](){
     dl_power_radio(dl_power_quiet());
+    dl_power_cpu(WiFi.getMode() != WIFI_OFF);
     uint32_t span = micros() - dl_power_win_us;
     if(span < DL_POWER_WINDOW_US) return;
     uint32_t pct = dl_power_idle_us / (span / 100);
@@ -117,11 +193,12 @@ uint32_t power_cmd(std::vector<std::string> vs){
                     : m != WIFI_STA            ? "on (hotspot)"
                     : dl_power_radio_asleep()  ? "sleeping between beacons"
                                                : "awake";
-  char b[96];
+  char b[112];
+  unsigned mhz = (unsigned)ESP.getCpuFreqMHz();
   if(dl_power_idle_pct < 0)
-    snprintf_P(b, sizeof(b), PSTR("WiFi radio %s, CPU idle share not measured yet"), radio);
+    snprintf_P(b, sizeof(b), PSTR("WiFi radio %s, CPU at %u MHz, idle share not measured yet"), radio, mhz);
   else
-    snprintf_P(b, sizeof(b), PSTR("WiFi radio %s, CPU idle %d%% of the last 10 s"), radio, (int)dl_power_idle_pct);
+    snprintf_P(b, sizeof(b), PSTR("WiFi radio %s, CPU at %u MHz, idle %d%% of the last 10 s"), radio, mhz, (int)dl_power_idle_pct);
   dl_notify("%s", b);
   return H4_CMD_OK;
 }

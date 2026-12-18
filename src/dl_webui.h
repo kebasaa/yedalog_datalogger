@@ -19,6 +19,104 @@ void differential_calibration(const std::vector<String> gas_list, String dif_cal
 void dl_toast(const std::string& msg);
 
 // ---------------------------------------------------------------------------
+//  The '@' lines over WiFi
+//
+//  Every '@' line (see DlAt below) and every dl_notify() message also goes into
+//  this log, numbered, so a program on the hotspot can fetch them with
+//  GET /api/at/<n> (dl_api.h) instead of reading the USB port. Over USB nothing
+//  changes. The oldest lines make room for new ones; a reader that falls that
+//  far behind is told how many it missed.
+//
+//  ESP32 only: on the ESP8266 these 20 KB would be most of the free heap.
+// ---------------------------------------------------------------------------
+#if defined(ARDUINO_ARCH_ESP32)
+#define DL_AT_LOG_BYTES 16384    // lines kept for /api/at
+#define DL_AT_LINE_MAX   4096    // longest line; caljson is about 2 KB
+#else
+#define DL_AT_LOG_BYTES 0
+#endif
+
+#if DL_AT_LOG_BYTES
+struct DlAtLog {
+  char     buf[DL_AT_LOG_BYTES];   // the lines, each ending in '\n', oldest first
+  size_t   used  = 0;
+  uint32_t first = 1;              // number of the oldest line kept
+  uint32_t next  = 1;              // number the next line gets
+
+  void add(const char* s, size_t n){
+    if(n + 1 > sizeof(buf)){ next++; first = next; used = 0; return; }   // cannot keep it
+    while(used + n + 1 > sizeof(buf)){
+      const char* nl = (const char*)memchr(buf, '\n', used);
+      size_t drop = nl ? (size_t)(nl - buf) + 1 : used;
+      memmove(buf, buf + drop, used - drop);
+      used -= drop;
+      first++;
+    }
+    memcpy(buf + used, s, n);
+    used += n;
+    buf[used++] = '\n';
+    next++;
+  }
+
+  // Appends the lines numbered `from` and up as "<n> <line>\n", stopping before
+  // `max` bytes (but always at least one line). Returns the number of the first
+  // line not appended: `next` when the reader is up to date.
+  uint32_t collect(uint32_t from, std::string& out, size_t max) const {
+    uint32_t n = first;
+    size_t off = 0;
+    if(from < first) from = first;
+    while(off < used && n < from){
+      off = (size_t)((const char*)memchr(buf + off, '\n', used - off) - buf) + 1;
+      n++;
+    }
+    while(off < used){
+      size_t len = (size_t)((const char*)memchr(buf + off, '\n', used - off) - (buf + off));
+      if(!out.empty() && out.size() + len + 12 > max) break;
+      char num[12];
+      snprintf(num, sizeof(num), "%lu ", (unsigned long)n);
+      out += num;
+      out.append(buf + off, len);
+      out += '\n';
+      off += len + 1;
+      n++;
+    }
+    return n;
+  }
+};
+static DlAtLog dl_at_log;
+#endif
+
+// Where '@' lines are written: the serial port, and a copy of each finished
+// line into the log above.
+class DlAtOut : public Print {
+ public:
+  size_t write(uint8_t c) override {
+    Serial.write(c);
+  #if DL_AT_LOG_BYTES
+    if(c == '\r') return 1;
+    if(c == '\n'){
+      if(!_too_long) dl_at_log.add(_line, _len);
+      _len = 0; _too_long = false;
+      return 1;
+    }
+    if(_len < sizeof(_line)) _line[_len++] = (char)c; else _too_long = true;
+  #endif
+    return 1;
+  }
+  size_t write(const uint8_t* b, size_t n) override {
+    for(size_t k = 0; k < n; k++) write(b[k]);
+    return n;
+  }
+ private:
+#if DL_AT_LOG_BYTES
+  char   _line[DL_AT_LINE_MAX];
+  size_t _len = 0;
+  bool   _too_long = false;
+#endif
+};
+static DlAtOut dl_at_out;
+
+// ---------------------------------------------------------------------------
 //  Telling the user something
 //
 //  One helper for all user-facing messages. Where the old dashboard needed a
@@ -47,6 +145,9 @@ void dl_notify(const char* fmt, ...){
   va_end(args);
 
   Serial.println(buf);
+#if DL_AT_LOG_BYTES
+  dl_at_log.add(buf, strlen(buf));     // also for a program reading /api/at
+#endif
   if(h4pSrc == wifiTag()){ h4wifi._reply(std::string(buf)); }
   dl_toast(std::string(buf));
 }
@@ -135,7 +236,7 @@ int dl_sensor_count(const String& gas){
 // About seven significant digits via %.*f (which both cores print reliably),
 // or null for NaN/inf.
 void dl_at_num(float v){
-  if(isnan(v) || isinf(v)){ Serial.print("null"); return; }
+  if(isnan(v) || isinf(v)){ dl_at_out.print("null"); return; }
   float a = fabsf(v);
   int dp = 6;
   if(a >= 1.0f){ dp = 6 - (int)floorf(log10f(a)); }
@@ -143,7 +244,7 @@ void dl_at_num(float v){
   if(dp > 9) dp = 9;
   char buf[24];
   snprintf(buf, sizeof(buf), "%.*f", dp, v);
-  Serial.print(buf);
+  dl_at_out.print(buf);
 }
 
 struct DlAt {
@@ -151,23 +252,23 @@ struct DlAt {
   bool top;
   // Top-level: "@type {". Nested (type == nullptr): just "{".
   explicit DlAt(const char* type = nullptr) : top(type != nullptr) {
-    if(top){ Serial.print('@'); Serial.print(type); Serial.print(' '); }
-    Serial.print('{');
+    if(top){ dl_at_out.print('@'); dl_at_out.print(type); dl_at_out.print(' '); }
+    dl_at_out.print('{');
   }
   void key(const char* k){
-    if(!first) Serial.print(',');
+    if(!first) dl_at_out.print(',');
     first = false;
-    Serial.print('"'); Serial.print(k); Serial.print("\":");
+    dl_at_out.print('"'); dl_at_out.print(k); dl_at_out.print("\":");
   }
   void num(const char* k, float v)       { key(k); dl_at_num(v); }
-  void i(const char* k, long v)          { key(k); Serial.print(v); }
-  void b(const char* k, bool v)          { key(k); Serial.print(v ? "true" : "false"); }
+  void i(const char* k, long v)          { key(k); dl_at_out.print(v); }
+  void b(const char* k, bool v)          { key(k); dl_at_out.print(v ? "true" : "false"); }
   void str(const char* k, const char* v) {
     key(k);
-    if(!v){ Serial.print("null"); return; }
-    Serial.print('"'); Serial.print(v); Serial.print('"');
+    if(!v){ dl_at_out.print("null"); return; }
+    dl_at_out.print('"'); dl_at_out.print(v); dl_at_out.print('"');
   }
-  void end(){ if(top) Serial.println('}'); else Serial.print('}'); }
+  void end(){ if(top) dl_at_out.println('}'); else dl_at_out.print('}'); }
 };
 
 // The logger's clock right now, or 0 when it has none.
@@ -179,27 +280,28 @@ uint32_t dl_now_epoch(){
 void dl_at_utc(DlAt& j){
   uint32_t now = dl_now_epoch();
   j.key("utc");
-  if(now) Serial.print((unsigned long)now); else Serial.print("null");
+  if(now) dl_at_out.print((unsigned long)now); else dl_at_out.print("null");
 }
 
-// One reading taken during a calibration step, so a client can plot it live.
-void dl_at_sample(const String& gas, int sensor, int i, float v){
+// One reading taken during a calibration step, so a client can plot it live:
+// reading i of n.
+void dl_at_sample(const String& gas, int sensor, int i, int n, float v){
   DlAt j("sample");
-  j.str("q", gas.c_str()); j.i("s", sensor); j.i("i", i); j.num("v", v);
+  j.str("q", gas.c_str()); j.i("s", sensor); j.i("i", i); j.i("n", n); j.num("v", v);
   j.end();
 }
 
 const char* cal_error_text(int code);
 
 // The outcome of one calibration step for one sensor. ok is true when the
-// values were stored - which includes code 4, where a late differential high
-// point still yields an offset.
+// values were stored.
+// readings: how many one-second readings meas averages (0 for values entered by hand).
 void dl_at_step(const char* kind, const String& gas, int sensor, const char* point,
-                float ref, float meas, int code, bool manual){
+                float ref, float meas, int code, bool manual, int readings = 0){
   DlAt j("step");
   j.str("kind", kind); j.str("q", gas.c_str()); j.i("s", sensor); j.str("point", point);
-  j.num("ref", ref); j.num("meas", meas);
-  j.b("ok", code == 0 || code == 4); j.i("code", code);
+  j.num("ref", ref); j.num("meas", meas); j.i("n", readings);
+  j.b("ok", code == 0); j.i("code", code);
   j.str("err", code ? cal_error_text(code) : "");
   j.b("manual", manual);
   dl_at_utc(j);
@@ -219,10 +321,8 @@ String cal_status_text(void){
 // Kept short: these end up in a 95-character toast after "co2 s1 span: REJECTED ".
 const char* cal_error_text(int code){
   switch(code){
-    case 1: return "over 2 h since the zero - redo the zero";
     case 2: return "under 10 s since the zero - is the span gas stable?";
     case 3: return "under 10 s since the low point - is it stable?";
-    case 4: return "over 10 min since the low point - offset only";
     case 5: return "no low point yet - do the low point first";
     case 6: return "high and low points too close";
     case 7: return "no zero for this sensor yet - do the zero first";
@@ -297,6 +397,8 @@ void dl_led_update() {
 }
 
 // --- WiFi on/off ----------------------------------------------------------
+void dl_power_cpu(bool fast);   // dl_power.h
+
 void dl_wifi_set(bool on) {
   // Logged to the card, not just the console. Everything about the radio happens
   // when the board is running from its own supply with no cable attached, which
@@ -305,6 +407,7 @@ void dl_wifi_set(bool on) {
   if (on) {
     if (h4wifi.apIsUp()) { dl_dbg("wifi on requested - already up"); return; }
     dl_wifi_last_station_ms = millis();   // start the idle clock, not at zero
+    dl_power_cpu(true);
     h4wifi.apUp();
     dl_dbg("WiFi ON");
     dl_notify("WiFi on");
@@ -663,15 +766,36 @@ uint32_t gpsevery_cmd(std::vector<std::string> vs) {
 // Defined in dl_sampling.h, which is included after this file.
 void processData(void);
 
+// --- Warm-up --------------------------------------------------------------
+bool dl_co2_fitted() {
+#if USE_SCD30
+  for (size_t i = 0; i < SCD_COUNT; ++i) if (scd_sensors[i]->is_present()) return true;
+#endif
+  return false;
+}
+
+// From power-on to the first sample of a duty-cycled wake.
+uint32_t dl_warmup_ms() {
+  uint32_t ms = warmup_s * 1000UL;
+  return dl_co2_fitted() && ms > DL_DUTY_FIRST_SAMPLE_MS ? ms : DL_DUTY_FIRST_SAMPLE_MS;
+}
+
+// Below this interval the board stays on: a wake would not be over before the
+// next one is due.
+uint32_t dl_always_on_below_s() {
+  return dl_co2_fitted() ? warmup_s + DL_WARMUP_MARGIN_S : DL_ALWAYS_ON_BELOW_S;
+}
+
 void dl_log_interval_apply(uint32_t seconds) {
   log_interval_s = seconds;
   if (sample_timer) h4.cancel(sample_timer);
   sample_timer = h4.every(log_interval_s * 1000UL, processData);
   // Say which mode this implies. A logger that quietly stopped sleeping because
   // somebody typed a small number is a support call nobody can diagnose.
-  if (log_interval_s < DL_ALWAYS_ON_BELOW_S)
-    dl_notify("Logging every %lu s - ALWAYS ON (below the %lu s handover threshold)",
-              (unsigned long)log_interval_s, (unsigned long)DL_ALWAYS_ON_BELOW_S);
+  if (log_interval_s < dl_always_on_below_s())
+    dl_notify("Logging every %lu s - ALWAYS ON (sleeping needs at least %lu s%s)",
+              (unsigned long)log_interval_s, (unsigned long)dl_always_on_below_s(),
+              dl_co2_fitted() ? " with this CO2 warm-up" : "");
   else
     dl_notify("Logging every %lu s - eligible for DS3231 handover",
               (unsigned long)log_interval_s);
@@ -683,6 +807,26 @@ uint32_t setlog_cmd(std::vector<std::string> vs) {
   if (seconds < 1 || seconds > 86400) { dl_notify("setlog takes 1..86400 seconds"); return H4_CMD_PAYLOAD_FORMAT; }
   h4_gvSetInt(DL_GV_LOG_SECS, (int)seconds, true);
   dl_log_interval_apply(seconds);
+  return H4_CMD_OK;
+}
+
+// warmup/<seconds> - how long after power-on a sleeping board waits before it
+// measures. Only used when an SCD30 is fitted, and only between sleeps: a board
+// that stays on samples at its interval as always.
+uint32_t warmup_cmd(std::vector<std::string> vs) {
+  if (vs.size() < 1) { dl_notify("Warm-up is %lu s", (unsigned long)warmup_s); return H4_CMD_OK; }
+  uint32_t seconds = (uint32_t)atol(vs[0].c_str());
+  if (seconds < DL_WARMUP_MIN_S || seconds > DL_WARMUP_MAX_S) {
+    dl_notify("warmup takes %lu..%lu seconds", (unsigned long)DL_WARMUP_MIN_S, (unsigned long)DL_WARMUP_MAX_S);
+    return H4_CMD_PAYLOAD_FORMAT;
+  }
+  warmup_s = seconds;
+  h4_gvSetInt(DL_GV_WARMUP, (int)seconds, true);
+  if (log_interval_s < dl_always_on_below_s())
+    dl_notify("Warm-up %lu s - logging every %lu s is too often to sleep, staying on",
+              (unsigned long)seconds, (unsigned long)log_interval_s);
+  else
+    dl_notify("Warm-up %lu s, from the next wake", (unsigned long)seconds);
   return H4_CMD_OK;
 }
 
@@ -940,7 +1084,7 @@ bool dl_sleep_blocked(const char** why) {
   // Below the threshold a wake cycle could not complete before the next one is
   // due, so handing over would mean missing samples - or worse, arming an alarm
   // that is already in the past by the time it is written.
-  if (log_interval_s < DL_ALWAYS_ON_BELOW_S) { *why = "interval is below the always-on threshold"; return true; }
+  if (log_interval_s < dl_always_on_below_s()) { *why = "interval is too short for the warm-up"; return true; }
   if (!duty_sample_done)                     { *why = "no sample logged yet this wake"; return true; }
   // Somebody is using the UI. Dropping the rail underneath them would look
   // exactly like a crash, and they have no way to ask for it back except the
@@ -949,6 +1093,11 @@ bool dl_sleep_blocked(const char** why) {
   // Bounded by DL_GPS_WINDOW_MAX_MS. Without this an alarm wake slept ~5 s in,
   // and an M8N cold start needs ~30 s - no window would ever have reached a fix.
   if (gps_window_open)                       { *why = "GPS window open";                return true; }
+#if USE_CAL
+  // The steps of an open session are in memory only, so switching off loses them.
+  // Bounded too: a forgotten session saves itself (CALIBRATION_TIMEOUT_MINUTES).
+  if (cal.session_open())                    { *why = "calibration in progress";        return true; }
+#endif
   return false;
 }
 
@@ -992,6 +1141,25 @@ void dl_try_sleep() {
     duty_retry_timer = h4.once(log_interval_s * 1000UL, [](){ duty_retry_timer = nullptr; dl_try_sleep(); });
 }
 
+// The sample a duty-cycled wake exists for, once the warm-up is over.
+void dl_first_sample() {
+#if USE_SCD30
+  uint32_t late = millis() - duty_first_sample_at;
+  bool waiting = false;
+  for (size_t i = 0; i < SCD_COUNT; ++i) {
+    if (!scd_sensors[i]->is_present() || scd_sensors[i]->has_data()) continue;
+    scd_sensors[i]->getData();
+    if (!scd_sensors[i]->has_data()) waiting = true;
+  }
+  if (waiting && late < DL_CO2_WAIT_MAX_MS) { h4.once(DL_CO2_WAIT_STEP_MS, dl_first_sample); return; }
+  dl_dbg("measuring %lu ms after start (CPU asleep %lu ms, CO2 %s)",
+         (unsigned long)millis(), (unsigned long)dl_nap_ms,
+         !dl_co2_fitted() ? "not fitted" : waiting ? "NOT READY" : "ready");
+#endif
+  duty_first_sample_at = 0;
+  processData();
+}
+
 // Arm the cycle for THIS wake. An alarm wake has nobody standing at the board,
 // so it sleeps as soon as a sample is safely written; a button or power-on wake
 // means a human is present, and gets the full window to reach for the WiFi
@@ -1004,12 +1172,22 @@ void dl_duty_arm() {
   // periodic timer to come round. Duty-cycled, the interval is realised by the
   // sleep, not by the timer - without this every wake would sit awake for a
   // whole logging interval before producing the row it woke up to produce.
-  h4.once(DL_DUTY_FIRST_SAMPLE_MS, processData);
-  uint32_t wait_ms = woke_on_alarm ? 1 : DL_WIFI_WINDOW_MS;
-  if (woke_on_alarm) dl_notify("Alarm wake - sleeping once a sample is logged");
-  else               dl_notify("Awake for %lu min before sleeping - press the WiFi button to stay up",
-                               (unsigned long)(DL_WIFI_WINDOW_MS / 60000));
-  duty_window_timer = h4.once(wait_ms, [](){ duty_window_timer = nullptr; dl_try_sleep(); });
+  // Counted from power-on, because that is when the sensors started warming up.
+  uint32_t now = millis(), warm = dl_warmup_ms();
+  uint32_t first_ms = warm > now + DL_DUTY_FIRST_SAMPLE_MS ? warm - now : DL_DUTY_FIRST_SAMPLE_MS;
+  duty_first_sample_at = now + first_ms;
+  h4.once(first_ms, dl_first_sample);
+  if (woke_on_alarm) {
+    dl_notify("Alarm wake - measuring in %lu s, then sleeping", (unsigned long)(first_ms / 1000));
+    // The sample itself puts the board to sleep. This is the fallback for one
+    // that could not be written.
+    duty_retry_timer = h4.once(first_ms + DL_CO2_WAIT_MAX_MS + DL_SLEEP_RETRY_MS,
+                               [](){ duty_retry_timer = nullptr; dl_try_sleep(); });
+    return;
+  }
+  dl_notify("Awake for %lu min before sleeping - press the WiFi button to stay up",
+            (unsigned long)(DL_WIFI_WINDOW_MS / 60000));
+  duty_window_timer = h4.once(DL_WIFI_WINDOW_MS, [](){ duty_window_timer = nullptr; dl_try_sleep(); });
 }
 
 // sleep/<0|1> - turn duty cycling on or off, persisted across reboots.
@@ -1051,18 +1229,22 @@ void cal_session_open(void){
   dl_notify("Calibration started. Nothing is saved until the session is closed");
 }
 
-// Save everything collected during the session: reconstruct whatever can be
-// derived first (still inside the session, so it costs no extra flash write),
-// then write once, then append one row to the calibration log on the SD card.
+// Save everything collected during the session: write once, then append one
+// row to the calibration log on the SD card. Only measured or entered points
+// are saved; coefficients are worked out from them on every lookup.
 void cal_session_commit(const char* reason){
   if(!cal.session_open()){ return; }
   if(cal_session_timeout_timer){ h4.cancel({cal_session_timeout_timer}); cal_session_timeout_timer = nullptr; }
 
-  cal.fix_all_calibrations(quantities, numSensors);
-  // Counted after the reconstruction, so the log on the SD card gets a row
-  // whenever something was actually saved
+  // The log on the SD card gets a row whenever something was actually saved
   bool saved_something = (cal.pending_count() > 0);
-  cal.commit_session();
+  if(!cal.commit_session()){
+    // Never report a save that did not happen. The session stays open with all
+    // its values, and the countdown restarts, so it is also tried again unasked.
+    cal_session_touch();
+    dl_notify("Calibration NOT saved: memory write failed. Session still open - run cal_stop again");
+    return;
+  }
   if(saved_something){ save_calibration_coefficients(); }
 
   dl_notify("%s", reason);
@@ -1135,9 +1317,35 @@ uint32_t cal_reset_cmd(std::vector<std::string> vs) {
   // through a session too and costs a single flash write.
   bool own_session = !cal.session_open();
   if(own_session){ cal.open_session(); }
-  cal.reset_all_calibrations(quantities, numSensors);
+  bool written = cal.reset_all_calibrations(quantities, numSensors);
   if(own_session){ cal.commit_session(); } else { cal_session_touch(); }
+  if(!written){
+    dl_notify("Calibration NOT reset: memory write failed - run cal_reset again");
+    return H4_CMD_OK;
+  }
   dl_notify("All calibration coefficients reset");
+  return H4_CMD_OK;
+}
+
+// calavg/<seconds> - how long a calibration step averages, one reading a
+// second; calavg alone says what it is. Kept across restarts. Not while a step
+// is measuring: that step keeps the period it started with anyway, but a
+// change in the middle would make its result hard to read.
+uint32_t calavg_cmd(std::vector<std::string> vs) {
+  if (vs.size() < 1) { dl_notify("Calibration steps average %lu s", (unsigned long)cal_avg_s); return H4_CMD_OK; }
+  if (vs.size() > 1) { dl_notify("calavg takes one number of seconds"); return H4_CMD_TOO_MANY_PARAMS; }
+  int seconds = 0;
+  if (!parse_cmd_int(vs[0], seconds) || seconds < (int)DL_CAL_AVG_MIN_S || seconds > (int)DL_CAL_AVG_MAX_S) {
+    dl_notify("calavg takes %lu..%lu seconds", (unsigned long)DL_CAL_AVG_MIN_S, (unsigned long)DL_CAL_AVG_MAX_S);
+    return H4_CMD_PAYLOAD_FORMAT;
+  }
+  if (calibration_running) {
+    dl_notify("A calibration step is measuring - change calavg after it");
+    return H4_CMD_NOT_NOW;
+  }
+  cal_avg_s = (uint32_t)seconds;
+  h4_gvSetInt(DL_GV_CAL_AVG, seconds, true);
+  dl_notify("Calibration steps now average %lu s", (unsigned long)cal_avg_s);
   return H4_CMD_OK;
 }
 
@@ -1349,8 +1557,8 @@ uint32_t cal_cmd(std::vector<std::string> vs) {
               return H4_CMD_NOT_NUMERIC;
             }
             if(!all_gases && !sensor_ok(cal_sensor)) return H4_CMD_OUT_OF_BOUNDS;
-            dl_notify("Zero calibration: %s, sensor %d, reference %.4g - measuring for 10 s",
-                      cal_gas.c_str(), cal_sensor, cal_ref_value);
+            dl_notify("Zero calibration: %s, sensor %d, reference %.4g - measuring for %lu s",
+                      cal_gas.c_str(), cal_sensor, cal_ref_value, (unsigned long)cal_avg_s);
             // "all" zeroes every sensor of every quantity in one pass (sensor -1).
             if(all_gases) absolute_calibration(quantities, "zero", -1, cal_ref_value);
             else          absolute_calibration({cal_gas.c_str()}, "zero", cal_sensor, cal_ref_value);
@@ -1369,8 +1577,8 @@ uint32_t cal_cmd(std::vector<std::string> vs) {
               return H4_CMD_NOT_NUMERIC;
             }
             if(!sensor_ok(cal_sensor)) return H4_CMD_OUT_OF_BOUNDS;
-            dl_notify("Span calibration: %s, sensor %d, reference %.4g - measuring for 10 s",
-                      cal_gas.c_str(), cal_sensor, cal_ref_value);
+            dl_notify("Span calibration: %s, sensor %d, reference %.4g - measuring for %lu s",
+                      cal_gas.c_str(), cal_sensor, cal_ref_value, (unsigned long)cal_avg_s);
             absolute_calibration({cal_gas.c_str()}, "span", cal_sensor, cal_ref_value);
         } else {
             dl_notify("Too many parameters for span calibration");
@@ -1399,7 +1607,8 @@ uint32_t cal_cmd(std::vector<std::string> vs) {
               dl_notify("Differential calibration needs two %s sensors", cal_gas.c_str());
               return H4_CMD_NOT_NOW;
             }
-            dl_notify("Differential calibration: %s, %s point - measuring for 10 s", cal_gas.c_str(), vs[2].c_str());
+            dl_notify("Differential calibration: %s, %s point - measuring for %lu s", cal_gas.c_str(), vs[2].c_str(),
+                      (unsigned long)cal_avg_s);
             if(all_gases) differential_calibration(quantities, low_high);
             else          differential_calibration({cal_gas.c_str()}, low_high);
         }
@@ -1421,7 +1630,16 @@ float measure_gas(String gas, int sensor){
   // so out-of-range requests (including differential's fixed sensor 1) return NaN.
   if(gas == "co2"){
   #if USE_SCD30
-    if(sensor >= 0 && sensor < (int)SCD_COUNT) gas_measured = scd_sensors[sensor]->airCO2();
+    // airCO2() is only the value the last getData() kept. Without asking the
+    // sensor here, CO2 changed only when the logger took a sample (every
+    // setlog seconds): the live readout and calstat stayed empty after a start,
+    // and a calibration step averaged one stale value ten times. getData()
+    // reads only when the SCD30 has a new value (every 2 s) and keeps the last
+    // one otherwise, so asking every second costs one status read.
+    if(sensor >= 0 && sensor < (int)SCD_COUNT){
+      scd_sensors[sensor]->getData();
+      gas_measured = scd_sensors[sensor]->airCO2();
+    }
   #endif
   }
   if (gas == "o2"){
@@ -1490,14 +1708,15 @@ struct DlCalTarget {
   int    n   = 0;      // readings that were numbers
 };
 
-// Readings per step, and how many of them must be numbers for the average to
-// count. An occasional NaN (a bus hiccup) no longer poisons the whole average;
-// a sensor that mostly fails is reported as such instead of stored.
-static const int DL_CAL_READINGS     = 10;
-static const int DL_CAL_MIN_READINGS = 5;
+// Readings per step: one a second for cal_avg_s seconds (calavg/<s>, 10 by
+// default), fixed when the step starts. At least half of them must be numbers
+// for the average to count: an occasional NaN (a bus hiccup) no longer poisons
+// the whole average, and a sensor that mostly fails is reported as such instead
+// of stored.
+static int dl_cal_min_readings(int readings){ return (readings + 1) / 2; }
 
-static float dl_cal_mean(const DlCalTarget& t){
-  return (t.n >= DL_CAL_MIN_READINGS) ? t.sum / (float)t.n : float(NAN);
+static float dl_cal_mean(const DlCalTarget& t, int readings){
+  return (t.n >= dl_cal_min_readings(readings)) ? t.sum / (float)t.n : float(NAN);
 }
 
 // sensor >= 0: that one sensor of the single quantity in gas_list.
@@ -1530,20 +1749,21 @@ void absolute_calibration(const std::vector<String> gas_list, String abs_cal_typ
   if (targets->empty()) { dl_notify("No sensor to calibrate"); return; }
   calibration_running = true;
   auto reading = std::make_shared<int>(0);
+  const int readings = (int)cal_avg_s;
 
   h4.nTimesRandom(
-        // Measure DL_CAL_READINGS times (every ~1.0-1.1s) & average
-        DL_CAL_READINGS, 1000, 1100,
-        [targets, reading]() {
+        // Measure once a second (every ~1.0-1.1 s) for cal_avg_s seconds & average
+        readings, 1000, 1100,
+        [targets, reading, readings]() {
             (*reading)++;
             for (DlCalTarget& t : *targets) {
               float v = measure_gas(t.gas, t.sensor);
-              dl_at_sample(t.gas, t.sensor, *reading, v);
+              dl_at_sample(t.gas, t.sensor, *reading, readings, v);
               if (!isnan(v)) { t.sum += v; t.n++; }
             }
         },
         // Run when timer finishes: average and store each target
-        [targets, abs_cal_type, ref_value]() {
+        [targets, abs_cal_type, ref_value, readings]() {
             const unsigned long ts = calibration_time_s(); // single timestamp
             int accepted = 0, rejected = 0;
             int last_code = 0;
@@ -1563,10 +1783,11 @@ void absolute_calibration(const std::vector<String> gas_list, String abs_cal_typ
               #endif
                 ref_val = env.dewpoint_to_mole_frac(ref_value, airp);
               }
-              float meas = dl_cal_mean(t);
+              float meas = dl_cal_mean(t, readings);
               int code = isnan(meas) ? 9
                        : cal.set_calibration_coeff(abs_cal_type, t.gas, t.sensor, ref_val, meas, ts);
-              dl_at_step(abs_cal_type.c_str(), t.gas, t.sensor, nullptr, ref_val, meas, code, false);
+              dl_at_step(abs_cal_type.c_str(), t.gas, t.sensor, nullptr, ref_val, meas, code, false,
+                         readings);
               // Per-sensor detail on the console only; the toast gets one line below.
               Serial.printf("%s s%d %s: %s, measured %.4f, reference %.4f %s\n",
                             t.gas.c_str(), t.sensor, abs_cal_type.c_str(),
@@ -1619,18 +1840,19 @@ void differential_calibration(const std::vector<String> gas_list, String dif_cal
   calibration_running = true;
   auto reading = std::make_shared<int>(0);
   const char* point = (dif_cal_type == "ref") ? "low" : "high";
+  const int readings = (int)cal_avg_s;
 
     h4.nTimesRandom(
-        DL_CAL_READINGS, 1000, 1100,
-        [targets, reading]() {
+        readings, 1000, 1100,
+        [targets, reading, readings]() {
             (*reading)++;
             for (DlCalTarget& t : *targets) {
               float v = measure_gas(t.gas, t.sensor);
-              dl_at_sample(t.gas, t.sensor, *reading, v);
+              dl_at_sample(t.gas, t.sensor, *reading, readings, v);
               if (!isnan(v)) { t.sum += v; t.n++; }
             }
         },
-        [targets, dif_cal_type, point]() {
+        [targets, dif_cal_type, point, readings]() {
             const unsigned long ts = calibration_time_s(); // single timestamp
             int accepted = 0, rejected = 0;
             int last_code = 0;
@@ -1638,17 +1860,17 @@ void differential_calibration(const std::vector<String> gas_list, String dif_cal
             for (size_t i = 0; i + 1 < targets->size(); i += 2) {
                 const DlCalTarget& t0 = (*targets)[i];
                 const DlCalTarget& t1 = (*targets)[i + 1];
-                float avg0 = dl_cal_mean(t0);
-                float avg1 = dl_cal_mean(t1);
+                float avg0 = dl_cal_mean(t0, readings);
+                float avg1 = dl_cal_mean(t1, readings);
                 int code = (isnan(avg0) || isnan(avg1)) ? 9
                          : cal.set_differential_coeff(dif_cal_type, t0.gas, avg0, avg1, ts,
                                                       dl_qty(t0.gas).diff_min);
-                dl_at_step("diff", t0.gas, 0, point, NAN, avg0, code, false);
-                dl_at_step("diff", t0.gas, 1, point, NAN, avg1, code, false);
+                dl_at_step("diff", t0.gas, 0, point, NAN, avg0, code, false, readings);
+                dl_at_step("diff", t0.gas, 1, point, NAN, avg1, code, false, readings);
                 Serial.printf("%s diff %s: %s, sensor 0 avg %.4f, sensor 1 avg %.4f %s\n",
                               t0.gas.c_str(), point, code ? cal_error_text(code) : "accepted",
                               avg0, avg1, dl_qty(t0.gas).unit);
-                if (code == 0 || code == 4) accepted++; else rejected++;
+                if (code == 0) accepted++; else rejected++;
                 last_code = code; last0 = avg0; last1 = avg1;
             }
 
@@ -1659,11 +1881,10 @@ void differential_calibration(const std::vector<String> gas_list, String dif_cal
             // LAST, so it survives in the toast slot - see absolute_calibration().
             if (targets->size() == 2) {
               const String& gas = targets->front().gas;
-              if (last_code && last_code != 4)
+              if (last_code)
                 dl_notify("%s diff %s: REJECTED (%s)", gas.c_str(), point, cal_error_text(last_code));
               else
-                dl_notify("%s diff %s: ACCEPTED s0 %.4g s1 %.4g%s", gas.c_str(), point, last0, last1,
-                          last_code == 4 ? " (offset only)" : "");
+                dl_notify("%s diff %s: ACCEPTED s0 %.4g s1 %.4g", gas.c_str(), point, last0, last1);
             } else {
               dl_notify("diff %s, all quantities: %d accepted, %d rejected", point, accepted, rejected);
             }

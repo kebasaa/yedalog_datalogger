@@ -9,6 +9,12 @@ char* dev_name = "Datalogger";
 #if H4P_USE_WIFI_AP
 String wifitype = "WIFI: AP mode";
 H4P_WiFi h4wifi(dev_name);
+#if DL_BOARD_COSIME
+// The radio stays off until the WiFi button asks for it. Set here because H4
+// starts its services before h4setup(): setting it there was too late, and the
+// radio spent every wake trying to join the placeholder network "h4".
+static const bool dl_ap_manual_set = (h4wifi.apManual = true);
+#endif
 #else
 String wifitype = "WIFI: Client mode";
 H4P_WiFi h4wifi(WIFI_SSID, WIFI_PASS, dev_name);
@@ -175,9 +181,23 @@ H4_TIMER duty_retry_timer   = nullptr;
 // How long to wait before re-testing a blocked sleep. Short enough that the board
 // goes down promptly once WiFi drops, long enough not to spam the console.
 const uint32_t DL_SLEEP_RETRY_MS = 30000;
-// How long after a duty-cycled wake to take the measurement. Long enough for the
-// sensors probed at boot to have settled, short enough that the wake stays short.
+// How long after a duty-cycled wake to take the measurement when no SCD30 is
+// fitted: long enough for the sensors probed at boot to have settled.
 const uint32_t DL_DUTY_FIRST_SAMPLE_MS = 3000;
+// An SCD30 needs far longer. MEASURED on two sensors over two cold starts: CO2
+// reads high after power-on, by 1-11 % at 31 s and by up to 3 % at 60 s. The wait
+// is counted from power-on and can be changed with warmup/<s>.
+const char* const DL_GV_WARMUP = "warm_secs";
+const uint32_t DL_WARMUP_DEFAULT_S = 60;
+const uint32_t DL_WARMUP_MIN_S     = 3;
+const uint32_t DL_WARMUP_MAX_S     = 300;
+uint32_t warmup_s = DL_WARMUP_DEFAULT_S;
+// If an SCD30 still has no reading by then, keep asking this long before logging
+// the row without it.
+const uint32_t DL_CO2_WAIT_MAX_MS  = 10000;
+const uint32_t DL_CO2_WAIT_STEP_MS = 250;
+uint32_t duty_first_sample_at = 0;    // millis() of this wake's measurement, 0 = none pending
+uint32_t dl_nap_ms = 0;               // CPU asleep this long during the warm-up (dl_power.h)
 // How recently Alarm1 must have been due for A1F to count as a genuine wake
 // rather than a flag left standing from a previous cycle. A real wake reaches
 // the check about two seconds after its alarm; this is generous against a slow
@@ -242,10 +262,20 @@ char     gps_boot_note[64] = "";      // probe result, logged after the BOOT lin
 // start" is 1.93 s on this hardware with SEN0465_BUSES declaring an unpopulated
 // channel (~0.9 s of that is the probe timeout for the absent one). Plus the
 // half-second margin asked for, rounded up to a whole second.
+// With an SCD30 the warm-up is added on top - see dl_always_on_below_s().
 const uint32_t DL_ALWAYS_ON_BELOW_S = 3;
+const uint32_t DL_WARMUP_MARGIN_S   = 15;   // start-up, a late CO2 reading, writing the row
 uint32_t log_interval_s = MEASUREMENT_INTERVAL;
 H4_TIMER sample_timer = nullptr;
 #endif
+
+// How long a calibration step averages, in seconds: one reading a second.
+// calavg/<s>; kept across restarts. The default is the 10 s it always was.
+const char* const DL_GV_CAL_AVG = "cal_avg_s";
+const uint32_t DL_CAL_AVG_DEFAULT_S = 10;
+const uint32_t DL_CAL_AVG_MIN_S     = 5;
+const uint32_t DL_CAL_AVG_MAX_S     = 300;
+uint32_t cal_avg_s = DL_CAL_AVG_DEFAULT_S;
 
 // --- Multiplexer sensors ----------------------------------------------------
 // One storage/pointer/count trio per type, sized from the *_BUSES list the user
@@ -323,9 +353,7 @@ int currentSensor = -9999;
 String currentGas = "all";
 String currentDiffGas = "all";
 bool calibration_running = false;
-// Repeating task that reconstructs missing calibration values, and the timer
-// that saves a calibration the user left switched on. Both are cancellable.
-H4_TIMER cal_fix_timer = nullptr;
+// Saves a calibration the user left switched on. Cancellable.
 H4_TIMER cal_session_timeout_timer = nullptr;
 #endif
 

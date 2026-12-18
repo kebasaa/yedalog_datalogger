@@ -27,6 +27,14 @@ class Cal {
     Cal(void);
 
     // Structures
+    // How a value was calibrated: a set of bits, written to the data files and
+    // reported as "flag". 0 is raw. Documented in the README's flag table.
+    static const int CAL_ONE_POINT = 1;   // an offset, from one point
+    static const int CAL_TWO_POINT = 2;   // a line, from two points
+    static const int CAL_VIA_OTHER = 4;   // through the other sensor's diff points
+    // So: 0 raw, 1 own zero or span, 2 own zero and span, 5 one diff point,
+    // 6 diff low and high points.
+
     struct CalibrationResult {
       float calibratedValue;
       int   flag;
@@ -44,9 +52,12 @@ class Cal {
     // discard_session() throws them away without writing anything. Everything
     // that reads a calibration value goes through read_var(), so the web UI and
     // the live measurements see the pending values straight away.
+    //
+    // commit_session() returns false if the values could not be written. The
+    // session then stays open with everything in it.
     bool   session_open(void) const;
     void   open_session(void);
-    void   commit_session(void);
+    bool   commit_session(void);
     void   discard_session(void);
     size_t pending_count(void) const;
 
@@ -80,7 +91,7 @@ class Cal {
 
     // Functions
     void  show_all_calibrations(std::vector<String> quantities, int numSensors);
-    void  reset_all_calibrations(std::vector<String> quantities, int numSensors);
+    bool  reset_all_calibrations(std::vector<String> quantities, int numSensors);   // false: not written
     void  create_var(String var_type, float val);
     void  update_var(String var_type, float val);
     void  erase_var(const std::string& name);
@@ -97,8 +108,6 @@ class Cal {
     // by that name.
     bool  put_value(String name, float val);
     CalibrationCoeffs get_calibration_coefficients(String currentGas, int currentSensor);
-    int   fix_calibration_coefficients(String currentGas, int currentSensor);
-    void  fix_all_calibrations(std::vector<String> quantities, int numSensors);
     CalibrationResult calibrate_linear(String currentGas, int currentSensor, float currentMeasurement);
     float read_calibration_var(String dataType, String calType, String currentGas, int currentSensor);
 
@@ -106,7 +115,6 @@ class Cal {
     // must be from the low point. A fixed 100 used to apply to everything, which
     // no temperature or humidity step could ever pass.
     int   set_differential_coeff(String dataType, String currentGas, float sen1, float sen2, unsigned long now_s, float min_separation);
-    int   update_cal_from_diff(String currentGas);
 
     String get_all_cal_header(std::vector<String> quantities, int numSensors);
     String get_all_cal_data(std::vector<String> quantities, int numSensors);
@@ -143,7 +151,7 @@ class Cal {
     uint16_t _emit(Print* out) const;    // out may be null: checksum only
     bool  _write_file(const char* path);
     bool  _persist_internal();
-    void  _persist_values();
+    bool  _persist_values();
     bool  _has_saved = false;
     std::function<void()> _on_saved;
     size_t _migrate_from_globals();
@@ -169,6 +177,11 @@ class Cal {
     unsigned long _zero_time[MAX_QUANTITIES][MAX_SENSORS];
     unsigned long _diff_low_time[MAX_QUANTITIES];
     int   _qidx(const String& gas) const;   // index into _quantities, or -1
+
+    // How stored points become coefficients: see get_calibration_coefficients().
+    struct OwnCal { float gain; float offset; int rank; };
+    OwnCal _own(const String& gas, int sensor);
+    int    _diff_map(const String& gas, int anchor, int other, float& gd, float& od);
 };
 
 //#endif

@@ -2,6 +2,62 @@
 
 ## 0.5
 
+### CO₂ on sleeping COSIME loggers
+
+**CO₂ values of 0.00 from sleeping loggers are not measurements.** A duty-cycled
+COSIME logger measured 3–4 s after power-on. The SCD30 had no reading by then,
+the driver passed on its start value of 0 ppm, and 0.00 was logged: in the logs
+of 1 September, on 14 of 16 alarm wakes. Treat such rows, and any average that
+includes them, as missing CO₂.
+
+- The SCD30 driver now reports "no reading" instead of 0 until the sensor has
+  delivered a measurement, and the row gets an empty field. A missing reading no
+  longer counts as a bus error. A measured 0 ppm, as in zero gas, is kept.
+- A duty-cycled wake now waits for the CO₂ sensors: the **warm-up**, counted from
+  power-on, 60 s unless changed with `warmup/<seconds>` (3–300). Measured on two
+  sensors over two cold starts, CO₂ read 1–11 % high at 31 s and was within 3 %
+  at 60 s. If an SCD30 still has no reading then, the logger asks again for up to
+  10 s and otherwise logs the row without it. Without an SCD30 nothing changes.
+- Sleeping needs a logging interval of at least the warm-up plus 15 s, so 75 s
+  by default. Below that the logger stays on, and `setlog` and `warmup` say so.
+
+**Pressure correction from the first sample.** The SCD30 got the air pressure
+only with every third sample, so the first two after a start were about 6 %
+low at 977 hPa, and a sleeping logger only ever takes the first. The pressure
+from the BME280 on the same bus is now sent before the measurement starts. The
+driver also stopped rewriting the SCD30's settings at every start: it writes
+only those that differ from what the sensor has stored.
+
+### Less power on the ESP32 boards
+
+**The radio really switches off on COSIME.** Its hotspot is meant to start only
+from the WiFi button (`apManual`). The flag was set in `h4setup()`, after H4 had
+already started its services, and with no network saved H4Plugins kept trying to
+join its placeholder network `h4`, so the radio was never off. The flag is now
+set before H4 starts, and H4Plugins leaves the radio off in that case
+(`ap_manual_radio_off` in `h4plugins.patch`). A saved network is still joined.
+Free heap with the radio off went from about 218 KB to 260 KB.
+
+**80 MHz while WiFi is off.** ESP32 boards now run at 80 MHz while the radio is
+off and at 240 MHz while it is on. `power` shows the current clock.
+`-DDL_POWER_SLOW_CPU=0` keeps 240 MHz.
+
+**The processor sleeps through the warm-up.** On an alarm wake the ESP32-S3 goes
+into light sleep until the sample is due, while the sensors stay powered.
+Measured: asleep for 58.6 s of a 60 s warm-up, and the sample was taken on time.
+It does not sleep after a button wake, while the hotspot or a GPS window is open,
+or with a computer on USB. The WiFi button wakes it. `-DDL_POWER_NAP=0` keeps it
+awake.
+
+The USB port does not survive light sleep. A cable plugged in during such a wake
+gets no port until the next power cycle, so unplug and plug in again. Four ways
+of restarting the port from the firmware were tried, and none worked. On battery
+the board switches itself off after the sample, so the next wake starts with a
+working port.
+
+Not tested yet: a sleep cycle on battery, a button wake from the light sleep,
+joining a saved network with the new radio handling, and the supply current.
+
 ### The CPU and the radio rest when there is nothing to do
 
 H4's `loop()` never waits, so the CPU ran at 100 % between samples. It now idles
@@ -47,6 +103,192 @@ Measured with 140 `calput` commands: all answered, the slowest after 22 ms.
 
 `calinfo` now gives the real MAC address on ESP32 while the hotspot is on, not
 zeros. YedaCalibrator needs it to warn about another logger's backup.
+
+### After a differential calibration, both sensors read the same
+
+They often did not. How stored points become gain and offset is rewritten, and
+now follows one rule (README, *How the stored points become a calibration*): a
+sensor with its own zero and span uses them; otherwise, with differential
+points, it follows the other sensor through them, onto that sensor's
+calibration; otherwise one own point gives an offset. Either sensor can be the
+one followed. A low point alone is enough; the high point adds the slope.
+
+What was wrong:
+
+- **A single zero or span point beat the diff.** Hand-entered 0/0 h2o zeros on
+  both sensors gave sensor 1 an offset of 0, and the diff low point (7.47 /
+  10.47 mmol/mol) did nothing.
+- **The diff mapped onto sensor 0's raw reading**, never its calibrated one, and
+  with low and high points sensor 0 lost its own calibration and went raw. One
+  case applied sensor 1's correction to sensor 0's reading.
+- **A rejected high point still wrote.** "High and low points too close" stored
+  0 and the low reading as the high point, so the next lookup divided by almost
+  zero: raw, or a gain of about −3000. It now stores nothing.
+- **Derived points were written as if measured**, every minute and on every
+  save, and a high point overwrote sensor 1's measured zero and span. Once
+  stored they looked real and no longer followed new diff points. Nothing
+  derived is stored now; it is worked out on every reading.
+- **A new low point kept the previous high point**, pairing points from
+  different times. It now clears it.
+
+**The calibration flags are new, and documented** (README, *Calibration flags*):
+a set of bits, 1 one point, 2 two points, 4 through the other sensor, so 0 raw,
+1 own offset, 2 own line, 5 and 6 following the other sensor through one or two
+diff points. The RH flag, which was the meaningless sum of the T, P and H2O
+flags, holds all three, one digit each (`206`). `calinfo` reports `"flags":2`,
+so YedaCalibrator names flags correctly for old and new firmware alike. Files
+written before keep the old flags; the README lists them.
+
+Points that earlier firmware derived and stored stay, since nothing tells them
+apart from measured ones. Clear any you do not trust with `calput/<name>/nan`.
+
+YedaCalibrator no longer starts a new dated `steps_<time>.csv` for every step
+after a change of columns: rows go to the newest file with the current columns.
+
+### No time limit between the points of a calibration
+
+A span was accepted only within 2 hours of the zero, and a differential high point
+only within 10 minutes of the low one; later, the high point was dropped and only
+an offset applied. The times were also lost at every power cut, so a span the next
+day was refused with "no zero for this sensor yet" although the zero was stored.
+
+Now a span works with any stored zero of that sensor, and a high point with any
+stored low point, so a single point can be redone on its own. The wait of at least
+10 seconds after a zero or low point stays. YedaCalibrator asks first when the
+point it builds on is over 2 hours old or from before it connected.
+
+### A calibration counts as saved only when it is
+
+The steps of a calibration session are in memory until `cal_stop` writes them to
+flash; a logger unplugged before that loses them. This cost a calibration, and
+nothing had said that it was not saved. The steps are still written only at the
+end of the session, but a missing save no longer goes unnoticed:
+
+- **YedaCalibrator** reports *Saved on the logger* only after the logger has
+  confirmed it, and warns if it has not. Closing the window or disconnecting with
+  unsaved values asks whether to save first. A CSV file that is locked, for
+  example by Excel, is reported instead of silently missing an entry.
+- **The logger** answers `Calibration NOT saved` if the write to flash fails, and
+  keeps the session open with its values. It used to say "Calibration saved"
+  either way. `cal_reset` reports a failed write too.
+- **No sleep during a calibration.** With `sleep/1` the logger could switch itself
+  off with a session open.
+
+The README also said that `h4/clear` and `h4/factory` erase the calibration. They
+have not since it moved to a file of its own; only `cal_reset` does.
+
+### The averaging period of a calibration step can be set
+
+A `cal` step averaged one reading a second for a fixed 10 s. `calavg/<seconds>`
+now sets it, 5–300 s, kept across restarts; 10 s remains the default, so nothing
+changes unless it is set. It applies to every step, whether started from
+YedaCalibrator, the web page or the console. `calinfo` reports it as `avg`,
+`@sample` says how many readings the step takes (`n`), and `@step` how many its
+result averages. A step still needs at least half of its readings to be numbers.
+
+YedaCalibrator has a box for it, *Each step averages*, showing the logger's
+value on connecting and changing it on the logger when edited. The progress bar
+and the wait for a result follow the period, and `steps.csv` gains a `readings`
+column. As with any change of columns, rows from now on go to a new dated
+`steps_<time>.csv` next to the old file. With older firmware the box is greyed
+out at 10 s.
+
+Step times are taken when a step finishes measuring, so a differential high
+point averaged for 300 s must start within 5 min of the low point's result to
+fall inside the 10 min that give a full calibration.
+
+### CO₂, H₂O and O₂ as the sensors measure them
+
+A zero calibration needs what a sensor reads in zero gas, and in three places
+the drivers lost exactly that.
+
+- **CO₂ (SCD30):** the library hands CO₂ on as a whole, unsigned number, so it
+  was rounded down to whole ppm and could not go below 0. The driver now reads
+  the measurement itself (the same CRC-checked read) and keeps the sensor's
+  float, e.g. 1061.166 ppm. In zero gas the SCD30 itself sends exactly 0.0: it
+  does not report below zero, so a sensor reading 0 may still sit a little low.
+- **H₂O (BME280):** Bosch's humidity formula, as the library runs it, clamps to
+  0–100 %RH and rounds to 1/1024 %. The driver now reads the raw values and the
+  trim itself and applies the same formula without the clamp, so dry gas can
+  read below zero.
+- **O₂ (SEN0465):** the library returned 0 %vol whenever a reply was missing
+  (nine zero bytes pass its checksum), the same for the module's voltage (0 V)
+  and temperature (−273.15 °C). Those are now "no reading". The module sends O₂
+  in steps of 0.1 %vol (1 mmol/mol) and cannot go below 0, so single readings
+  stay whole mmol/mol; a calibration step's average over its readings is finer.
+- A measured 0 is now always kept as a reading; an empty field only means no
+  reading.
+
+### Firmware updates and calibration over the WiFi hotspot
+
+ESP32-S3 loggers (COSIME) no longer need a cable for either.
+
+- **Firmware updates over WiFi.** With the PC on the hotspot:
+  `pio run -e esp32s3-devkitc-wifi -t upload`. The PC pushes the firmware to the
+  logger (TCP port 3233, `scripts/wifi_upload.py`), which checks its MD5,
+  switches to it and restarts. Not espota: that has the logger connect back to
+  the PC, and Windows Firewall blocked that on the hotspot. The hotspot password
+  is the protection; the update asks for none. The first firmware with this has
+  to go on over USB.
+- **YedaCalibrator over WiFi.** The port list now ends with *WiFi - the logger's
+  hotspot (192.168.4.1)*. Commands go to `/rest/<command>`, and the `@` lines
+  that used to reach only the USB port are kept by the logger, numbered (the
+  last 16 KB, with its messages), and fetched from the new `GET /api/at/<n>`
+  about once a second. Everything works as over USB.
+- ESP8266 loggers are unchanged: they update and calibrate over USB only, as
+  the 16 KB log would take most of their free memory.
+
+### YedaCalibrator follows every quantity at once
+
+`calstat/all` reads every sensor of every quantity in one `@live` line, each
+reading naming its quantity (about 14 sensor reads on a COSIME board). Plain
+`calstat` is unchanged. YedaCalibrator polls it every 2 s (each poll keeps the
+logger busy for about 0.3 s) and keeps a
+history per quantity from the moment of connecting, so switching from, say,
+temperature to h2o shows h2o's whole record instead of an empty plot. With older
+firmware it records only the quantity on screen, as before.
+
+**CO₂ is read when asked.** Every other quantity was read from its sensor on
+request, but CO₂ returned the value kept from the last logging sample. The live
+readout and `calstat` showed no CO₂ until the first sample after a start, then
+a value that changed only every `setlog` seconds. A CO₂ calibration step
+averaged that one value ten times instead of ten readings. CO₂ now asks the
+SCD30, which has a new value every 2 s.
+
+Also in YedaCalibrator:
+
+- **The logger's time:** on connecting, a pop-up shows both clocks and asks
+  before setting the logger's when it is more than 2 s off; *Set logger time*
+  does it at any moment. Calibration stays blocked while the clock is off, but
+  backup, restore and export work.
+- **Calibrated lines were hidden** wherever they equal raw: on every
+  uncalibrated sensor, and on sensor 0, the reference of a differential
+  calibration, which always stays raw. Raw is now a wide pale line with the
+  dashed calibrated line on top.
+- **Rejected steps pop up** with the reason, since they change nothing; before,
+  the reason showed for 20 s in the status bar. *Diff: high point* is only
+  offered after an accepted low point.
+
+### YedaCalibrator for macOS and Linux, with an icon
+
+Every published release now gets four YedaCalibrator downloads, built and
+tested by `.github/workflows/calibrator-release.yml`: Windows (`-win64.zip`),
+macOS on Apple silicon (`-macos-arm64.zip`, an unsigned `.app`), Ubuntu 24.04
+and Fedora (`-x86_64.tar.gz`). They are attached only when all four builds
+succeed; a manual run of the workflow keeps them as workflow artifacts. Running
+them is described in `tools/calibrator/README.md`.
+
+- **An icon**, the logger from the repository logo on a white tile, for the
+  exe, the window, the taskbar and the Dock (`assets/make_icon.py` makes it).
+  Run from source on Windows, the app now shows under its own icon in the
+  taskbar instead of Python's.
+- One PyInstaller spec, `YedaCalibrator.spec`, for all systems: `build.ps1`
+  uses it, and the new `build.sh` builds on macOS and Linux.
+- **On Linux, a refused serial port says why:** the user is not in the
+  `dialout` group. On every system, a port that does not open is now reported
+  once, instead of the app retrying without a word.
+- On macOS the settings go to `~/.config/ETH/YedaCalibrator.ini`, not into the
+  app.
 
 ### The oldest logs really are deleted when the SD card is full
 

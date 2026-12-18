@@ -28,25 +28,33 @@ class SCD {
     // Functions
     //----------
     bool  init(void);
+    bool  is_present(void) const { return sensorPresent; }
+    // False until the sensor has delivered a reading since power-on
+    bool  has_data(void) const { return !isnan(co2_value); }
     void  getData(void);
     float airT(void);
     float airRH(void);
     float airCO2(void);
 	
 	  void set_interval(int interval);
-	  void set_air_pressure(float pressure_Pa);
+	  bool set_air_pressure(float pressure_Pa);
     bool calibrate_with_reference(uint16_t reference_gas);
 	  void read_calibration_value(void);
     void enable_self_calibration(bool enable=false);
 	
   private:
+    // One measurement as sent, CRC-checked: CO2 in ppm as a float, so below 0
+    // and fractions of a ppm come through (the library rounds to whole ppm).
+    bool  _read_exact(float& co2, float& t, float& rh);
     SCD30 co2sensor;
     bool  sensorPresent = false;
     int   error_status = 0;
     int   i2c_bus_id = 1;
-    float co2_value = 0;
-    float rh_value = 0;
-    float t_value = 0;
+    bool  _started = false;          // measurement started since boot
+    // NAN, not 0: a reading of 0 that was never measured looks like data
+    float co2_value = NAN;
+    float rh_value = NAN;
+    float t_value = NAN;
 
   #if I2C_MULTI
     MULTI* _mux = nullptr;
