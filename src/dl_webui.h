@@ -27,14 +27,10 @@ void dl_toast(const std::string& msg);
 //  changes. The oldest lines make room for new ones; a reader that falls that
 //  far behind is told how many it missed.
 //
-//  ESP32 only: on the ESP8266 these 20 KB would be most of the free heap.
+//  It takes 20 KB of RAM.
 // ---------------------------------------------------------------------------
-#if defined(ARDUINO_ARCH_ESP32)
 #define DL_AT_LOG_BYTES 16384    // lines kept for /api/at
 #define DL_AT_LINE_MAX   4096    // longest line; caljson is about 2 KB
-#else
-#define DL_AT_LOG_BYTES 0
-#endif
 
 #if DL_AT_LOG_BYTES
 struct DlAtLog {
@@ -226,8 +222,7 @@ int dl_sensor_count(const String& gas){
 //  line, "@<type> <JSON object>", so a reader can pick them out of everything
 //  else on the console - [ap] heartbeats, [dbg] lines, GPS chatter - without
 //  parsing prose. Written straight to Serial, piece by piece, NOT built in
-//  dl_api_buf: that buffer is shared with the HTTP handlers, and on the ESP8266
-//  every byte of RAM counts.
+//  dl_api_buf: that buffer is shared with the HTTP handlers.
 //
 //  Strings passed to str() must not need JSON escaping; callers use fixed names
 //  or run dl_json_escape() first.
@@ -371,7 +366,6 @@ bool parse_cmd_int(const std::string& param, int& out){
 //
 //    /rest/settime/2026/7/31/13/45/9
 // ---------------------------------------------------------------------------
-#if DL_BOARD_COSIME
 // --- User LED -------------------------------------------------------------
 // One LED, four things worth saying, so the highest-priority active state wins
 // and everything goes through here. Scattered flashX() calls would let two
@@ -902,7 +896,6 @@ void dl_power_off(uint32_t seconds) {
   delay(2000);
   dl_notify("Rail dropped but MCU still fed from USB - RTC and sensors are now unpowered");
 }
-#endif
 
 
 uint32_t settime_cmd(std::vector<std::string> vs) {
@@ -923,8 +916,8 @@ uint32_t settime_cmd(std::vector<std::string> vs) {
     }
   }
 
-  // The same window is enforced by is_gps_epoch_sane() and, more importantly, by
-  // read_rtc_restart_record() - a year outside it would be accepted here and then
+  // The same window is enforced by is_gps_epoch_sane() and, more importantly, when the
+  // battery-backed clock is read at boot - a year outside it would be accepted here and then
   // silently refused on the way back in after a restart.
   if(part[0] < (int)GPS_YEAR_MIN || part[0] > (int)GPS_YEAR_MAX){
     dl_notify("Year must be between %u and %u", (unsigned)GPS_YEAR_MIN, (unsigned)GPS_YEAR_MAX);
@@ -957,9 +950,8 @@ uint32_t settime_cmd(std::vector<std::string> vs) {
   // missing even though data rows were being logged.
   format_utc_date(epoch, last_valid_gps_date, sizeof(last_valid_gps_date));
 
-  // Survive a watchdog or supervisor restart. Not a power cycle - RTC user memory
-  // does not, and pretending otherwise would be worse than saying so.
-  write_rtc_restart_record(epoch, RTC_REASON_MANUAL_TIME);
+  // Survive a restart, and with a good coin cell a power cut (DS3231).
+  dl_persist_clock(epoch);
 
   // Deliberately NOT setting gps_time_sane: it is recomputed every sample, and if
   // it were true this hand-set time would be written into the timestamp_utc
@@ -970,7 +962,6 @@ uint32_t settime_cmd(std::vector<std::string> vs) {
   return H4_CMD_OK;
 }
 
-#if DL_BOARD_COSIME
 // setwake/<seconds> - arm the DS3231 to wake the board, WITHOUT powering off.
 // Lets the handover be verified (does A1F set at the right moment?) separately
 // from the thing that makes a mistake expensive.
@@ -1208,7 +1199,6 @@ uint32_t sleep_cmd(std::vector<std::string> vs) {
   duty_window_timer = h4.once(DL_WIFI_WINDOW_MS, [](){ duty_window_timer = nullptr; dl_try_sleep(); });
   return H4_CMD_OK;
 }
-#endif
 
 void save_calibration_coefficients(void);
 void cal_session_commit(const char* reason);

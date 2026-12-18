@@ -82,11 +82,7 @@ void h4setup(){
 #if USE_MQTT
 	h4.every(300, []()
 			 {
-#if defined(ARDUINO_ARCH_ESP32)
 				Serial.printf("H=%u M=%u m=%u S=%u\n", _HAL_freeHeap(MALLOC_CAP_INTERNAL), _HAL_maxHeapBlock(MALLOC_CAP_INTERNAL), _HAL_minHeapBlock(MALLOC_CAP_INTERNAL), uxTaskGetStackHighWaterMark(NULL));
-#else
-				Serial.printf("H=%u M=%u m=%u\n", _HAL_freeHeap(), _HAL_maxHeapBlock(), _HAL_minHeapBlock());
-#endif
 				h4p["heap"] = _HAL_freeHeap();
 				h4p["pool"] = mbx::pool.size();
 				});
@@ -96,10 +92,6 @@ void h4setup(){
                                              // otherwise read "v"WS_VERSION as a
                                              // user-defined literal suffix
   boot_ms = millis();
-#if defined(ARDUINO_ARCH_ESP8266)
-  boot_id = ESP.getChipId() ^ micros();
-  sanitize_csv_text(ESP.getResetReason(), reset_reason_buf, sizeof(reset_reason_buf));
-#else
   boot_id = micros();
   // This used to be the literal string "unknown", which threw away the one fact
   // that separates a collapsing rail from a firmware crash. Every CSV row and
@@ -120,14 +112,6 @@ void h4setup(){
       default:               why = "unknown";  break;
     }
     sanitize_csv_text(String(why), reset_reason_buf, sizeof(reset_reason_buf));
-  }
-#endif
-  RtcRestartRecord rtc_record;
-  rtc_time_valid = read_rtc_restart_record(rtc_record);
-  if (rtc_time_valid) {
-    rtc_boot_epoch = rtc_record.epoch;
-    strncpy(boot_time_source_buf, "waiting", sizeof(boot_time_source_buf) - 1);
-    boot_time_source_buf[sizeof(boot_time_source_buf) - 1] = '\0';
   }
 
   Serial.println(F(""));
@@ -155,7 +139,6 @@ void h4setup(){
   h4p.addCmd("settime", 0, 0, settime_cmd);
   // Radio state and how much of the time the CPU rests (dl_power.h).
   h4p.addCmd("power", 0, 0, power_cmd);
-#if DL_BOARD_COSIME
   h4p.addCmd("setwake", 0, 0, setwake_cmd);
   h4p.addCmd("poweroff", 0, 0, poweroff_cmd);
   h4p.addCmd("gpsnow", 0, 0, gpsnow_cmd);
@@ -169,7 +152,6 @@ void h4setup(){
   h4p.addCmd("dumpfile", 0, 0, dumpfile_cmd);
   h4p.addCmd("rtcregs", 0, 0, rtcregs_cmd);
 #endif
-#endif
 
   // Non-i2c devices
 #if RUN_TEST
@@ -180,7 +162,7 @@ void h4setup(){
   // SPI devices
 #if USE_MICROSD
 Serial.print(F("- MicroSD:                  "));
-  dl_spi_begin();               // COSIME names its SPI pins; the 8266 uses defaults
+  dl_spi_begin();               // COSIME names its SPI pins
   if(! sd.init(DL_PIN_SD_CS)){
     Serial.println(F("Failed (SD card missing)"));
   } else {
@@ -201,7 +183,7 @@ Serial.print(F("- MicroSD:                  "));
 #if USE_BATTERY
   Serial.print(F("- Battery:                  "));
   dl_adc_begin();               // 11 dB attenuation on COSIME: 4.2 V cell = 2.1 V at the pin
-  dl_ext_power_begin();         // charger power-good input, COSIME only
+  dl_ext_power_begin();         // charger power-good input
   bat.configure(DL_PIN_BATT, DL_BATT_DIVIDER, DL_BATT_ABSENT_MV);
   Serial.println(bat.init() ? F("Success") : F("Failed (Battery not detected)"));
 #endif
@@ -231,7 +213,6 @@ Serial.print(F("- MicroSD:                  "));
   // board has no clock that survives a reboot, so it sits at "Waiting for first
   // fresh/sane GPS date/time" until someone types settime - and with no GPS
   // fitted, forever.
-#if DL_BOARD_COSIME
   Serial.print(F("- DS3231 clock:             "));
   ds3231_present = i2c_bus_ok && rtc.init();
   if (!i2c_bus_ok) {
@@ -344,7 +325,6 @@ Serial.print(F("- MicroSD:                  "));
   gps_due = dl_gps_window_due(rtc_time_valid ? rtc_boot_epoch : 0, &gps_due_why);
   if (gps_due) dl_gps_power_on();
 #endif
-#endif
 
   // i2c multiplexer
 #if I2C_MULTI
@@ -364,7 +344,6 @@ Serial.print(F("- MicroSD:                  "));
   // FET opens the GPS's ground while +3V3 and the bus pull-ups stay connected, so
   // the part back-powers instead of switching off.
 #if USE_GPS
-#if DL_BOARD_COSIME
   // UART GPS on J11 (or the Qwiic one on J12 in a DL_GPS_UART=0 build). The
   // UART one is not on the I2C bus, so a stuck bus is irrelevant to it.
   Serial.print(DL_GPS_UART ? F("  - u-blox GPS (UART):      ")
@@ -375,13 +354,6 @@ Serial.print(F("- MicroSD:                  "));
   } else {
     Serial.printf("Off - no window due (%s)\n", gps_due_why);
   }
-#else
-  Serial.print(F("  - XA1110 GPS:             "));
-  gps_present = i2c_bus_ok && gps.init();
-  Serial.println(!i2c_bus_ok ? F("Skipped (bus stuck)")
-                            : gps_present ? F("Success") : F("Failed (not fitted?)"));
-  dl_i2c_apply_limits();   // SparkFun_I2C_GPS calls Wire.begin(): resets the limit
-#endif
 #endif
 
 // Creates the list of everything that can be calibrated
@@ -435,7 +407,6 @@ Serial.print(F("- MicroSD:                  "));
 #endif
 
 #if USE_SEN0465
-#if DL_BOARD_COSIME
   // Retry until every instance answers or the bound expires, whichever is first.
   // One shared loop, so the worst case is a single timeout for the whole set
   // rather than one per absent channel. Report the elapsed time: the bound above
@@ -470,13 +441,6 @@ Serial.print(F("- MicroSD:                  "));
                                                (unsigned long)SEN_BOOT_PROBE_TIMEOUT_MS);
     }
   }
-#else
-  for (size_t i = 0; i < SEN_COUNT; ++i) {
-    Serial.printf("  - SEN0465 sensor (bus %u):   ", (unsigned)sen_buses[i]);
-    Serial.println(!i2c_bus_ok ? F("Skipped (bus stuck)")
-                               : sen_sensors[i]->init() ? F("Success") : F("Failed"));
-  }
-#endif
 #endif
 
 #if USE_ADS1115
@@ -522,44 +486,12 @@ Serial.print(F("- MicroSD:                  "));
   // Only poll a GPS that answered. Otherwise re-probe slowly instead: a unit whose
   // GPS is slow to power up, or plugged in later, still gets found, without paying
   // an absent-device I2C timeout four times a second in the meantime.
-#if DL_BOARD_COSIME
   // Windowed rather than continuous, and opened further down - after safe mode
   // has been decided, which this point in the boot is too early to know. No slow
   // re-probe either: the window schedule (dl_gps_schedule_apply) is the re-probe,
   // once per interval instead of once a minute.
-#else
-  // Drain the GPS FIFO in bounded slices. This keeps Wi-Fi, the web UI and the
-  // sensor sampler responsive even when the GPS delivers a burst of NMEA data.
-  auto gps_start_polling = [](){
-    if (gps_poll_timer) return;
-    gps_poll_timer = h4.every(GPS_POLL_INTERVAL_MS, [](){
-      if (gps_quarantine_active) return;
-      uint32_t chars = gps.update_values(GPS_SLICE_MAX_MS, GPS_SLICE_MAX_CHARS);
-      gps_chars_since_sample += chars;
-      if (gps.pollTimedOut()) gps_poll_timeout_count++;
-    });
-  };
-
-  // Safe mode skips the GPS window for the same reason it skips the AP: after
-  // repeated short boots, do less, not more.
-  if (gps_present && !DL_IN_SAFE_MODE) {
-    gps_start_polling();
-  } else {
-    // Re-probe only. The supply is not touched: PWR_SW1 stays asserted for the
-    // life of the board, so a GPS plugged in later is already grounded and simply
-    // starts answering.
-    gps_probe_timer = h4.every(GPS_REPROBE_MS, [gps_start_polling](){
-      if (!gps.init()) return;
-      gps_present = true;
-      dl_notify("GPS appeared - starting polling");
-      if (gps_probe_timer) { h4.cancel(gps_probe_timer); gps_probe_timer = nullptr; }
-      gps_start_polling();
-    });
-  }
-#endif
 #endif
 
-#if DL_BOARD_COSIME
   // --- User LED and the WiFi button ----------------------------------------
   //
   // The AP does not come up on its own: h4wifi.apManual was set before H4
@@ -607,7 +539,6 @@ Serial.print(F("- MicroSD:                  "));
       dl_wifi_set(false);
     }
   });
-#endif
 
   // --- TEMPORARY: access-point heartbeat -----------------------------------
   // Diagnostic for "the phone sees the hotspot but never gets an IP address".
@@ -692,7 +623,7 @@ Serial.print(F("- MicroSD:                  "));
     }
   });
 
-  // How long a calibration step averages (calavg), on every board
+  // How long a calibration step averages (calavg)
   {
     uint32_t avg = h4_gvExists(DL_GV_CAL_AVG) ? (uint32_t)h4_gvGetInt(DL_GV_CAL_AVG)
                                               : DL_CAL_AVG_DEFAULT_S;
@@ -700,8 +631,7 @@ Serial.print(F("- MicroSD:                  "));
   }
 
   // Set up regular measurements
-#if DL_BOARD_COSIME
-  // Runtime-settable on COSIME; MEASUREMENT_INTERVAL remains the default, so a
+  // Runtime-settable; MEASUREMENT_INTERVAL remains the default, so a
   // board that has never been configured samples exactly as it always did.
   {
     uint32_t secs = h4_gvExists(DL_GV_LOG_SECS) ? (uint32_t)h4_gvGetInt(DL_GV_LOG_SECS)
@@ -812,9 +742,6 @@ Serial.print(F("- MicroSD:                  "));
 #endif
 
   dl_duty_arm();
-#else
-  h4.every(MEASUREMENT_INTERVAL * 1000, processData);
-#endif
 
   // Calibration coefficients are worked out from the stored points on every
   // lookup (Cal::get_calibration_coefficients). Nothing derived is stored: a

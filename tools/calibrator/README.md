@@ -115,7 +115,7 @@ restore. It is a little slower, since the app asks the logger for news about
 once a second. The logger keeps its hotspot on while the PC is connected. It
 needs firmware from December 2026 or later (with `GET /api/at`, see the
 [main README](../../README.md#the--lines-over-wifi)); older firmware connects
-but never answers. ESP8266 loggers work over USB only.
+but never answers.
 
 New firmware can go over the same hotspot:
 `pio run -e esp32s3-devkitc-wifi -t upload`

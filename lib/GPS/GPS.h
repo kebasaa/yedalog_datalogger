@@ -11,8 +11,8 @@
 
 // Transport. Only init() and update_values() differ; every accessor below reads
 // the TinyGPS++ interpreter, which neither knows nor cares where the bytes came
-// from. DL_GPS_UART is set per-environment so the ESP8266 keeps the I2C path
-// byte-for-byte unchanged.
+// from. DL_GPS_UART is set per environment in platformio.ini; without it the
+// GPS is on I2C.
 #ifndef DL_GPS_UART
 #define DL_GPS_UART 0
 #endif

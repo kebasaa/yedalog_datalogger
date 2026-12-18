@@ -1,18 +1,4 @@
 #pragma once
-// lwIP internals, for the TIME_WAIT purge in dl_start_scan(). Private header:
-// nothing here uses it beyond walking tcp_tw_pcbs and aborting what is on it.
-//
-// ESP8266 only, deliberately. The purge is a defragmentation remedy for an
-// allocator that cannot compact and a heap with a few KB free - see the comment
-// at the loop itself, which also records that it has never yet been observed to
-// do anything. On ESP32 lwIP lives behind a different (thread-safe, tcpip-task)
-// API and reaching into its private pcb lists from application code would be
-// both unnecessary and unsafe.
-#if defined(ARDUINO_ARCH_ESP8266)
-extern "C" {
-#include <lwip/priv/tcp_priv.h>
-}
-#endif
 // ============================================================================
 //  Datalogger framework internals: HTTP/JSON API and static file serving
 //  Included ONLY by datalogger.h (one translation unit). Beginners never need
@@ -41,17 +27,10 @@ extern "C" {
 // ---------------------------------------------------------------------------
 
 // The status payload is built here rather than on the heap. It is emitted up
-// to once a second and the ESP8266 refuses new TCP connections below ~13 KB
-// free, so repeatedly allocating and freeing a ~1 KB string is exactly the
-// fragmentation this device cannot afford.
+// to once a second, and repeatedly allocating and freeing a ~1 KB string would
+// fragment the heap.
 // Shared by the status and calibration payloads - only one request is served at
 // a time, so they cannot collide.
-//
-// Do NOT grow this to make a payload fit. Every byte here is .bss, and .bss comes
-// straight off the heap ceiling: measured free heap while a request is actually
-// being served on this board is around 850 bytes, so an extra 512 bytes of buffer
-// costs nearly two thirds of the working memory a request has. Make the payload
-// smaller instead - dl_send_cal_json() omits values it has nothing to report.
 static char dl_api_buf[1792];
 
 // Server-initiated message ("Calibration saved", a late error from a /rest
@@ -761,14 +740,12 @@ size_t dl_status_json(){
   // is fitted but has never been set. Distinguishing "no DS3231" from "DS3231
   // whose oscillator stopped" is what tells you to fit a coin cell rather than
   // go looking for a wiring fault.
-#if DL_BOARD_COSIME
   p += snprintf(b + p, N - p, ",\"ds3231\":{\"present\":%s,\"lost\":%s}",
     ds3231_present ? "true" : "false",
     rtc.lost_power() ? "true" : "false");
 
   // Scheduling. Its presence is also what tells the page to render the controls
-  // at all - the same trick "pwr" uses above, so one app.js serves both boards
-  // and the ESP8266 simply never sees them.
+  // at all.
   p += snprintf(b + p, N - p, ",\"sched\":{\"log\":%lu,\"gpsh\":%lu,\"alwayson\":%s,\"gpswin\":%s,\"sleep\":%s,\"woke\":\"%s\",\"setup\":%s}",
     (unsigned long)log_interval_s,
     (unsigned long)(h4_gvExists(DL_GV_GPS_HOURS) ? h4_gvGetInt(DL_GV_GPS_HOURS) : (int)DL_GPS_HOURS_DEFAULT),
@@ -777,7 +754,6 @@ size_t dl_status_json(){
     duty_sleep_enabled ? "true" : "false",
     woke_on_alarm ? "alarm" : "button",
     dl_setup_mode ? "true" : "false");
-#endif
 
 #if USE_GPS
   p += snprintf(b + p, N - p,
@@ -812,10 +788,8 @@ size_t dl_status_json(){
   // 1 or null, matching the CSV column: only "present" is a positive detection, so
   // everything else is null rather than a 0 that would claim more than is known.
   // See the note in dl_sampling.h. Boards with no power-good input omit the key.
-#if DL_BOARD_COSIME
   p += snprintf(b + p, N - p, ",\"pwr\":%s",
     dl_ext_power() == DL_PWR_PRESENT ? "1" : "null");
-#endif
 
 #if USE_MICROSD
   p += snprintf(b + p, N - p,
@@ -997,23 +971,17 @@ static void dl_send_cal_json(H4AW_HTTPHandler* h){
 //  point at full precision: a serial cable has no heap budget to protect.
 // ---------------------------------------------------------------------------
 
-#if defined(ARDUINO_ARCH_ESP32)
 #include <esp_mac.h>
-#endif
 
 // The address of the station interface, which identifies this logger. Asked of the
-// chip on the ESP32: there WiFi.macAddress() gives all zeros while only the
+// chip: WiFi.macAddress() gives all zeros while only the
 // hotspot is running, and the calibrator could not tell two loggers apart.
 static String dl_station_mac(){
-#if defined(ARDUINO_ARCH_ESP32)
   uint8_t m[6] = {0};
   esp_read_mac(m, ESP_MAC_WIFI_STA);
   char b[18];
   snprintf(b, sizeof(b), "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
   return String(b);
-#else
-  return WiFi.macAddress();
-#endif
 }
 
 // calinfo - who this logger is and what its clock says.
@@ -1022,13 +990,7 @@ uint32_t calinfo_cmd(std::vector<std::string> vs) {
   DlAt j("info");
   j.str("dev", dl_json_escape(h4p[deviceTag()]).c_str());
   j.str("ver", WS_VERSION);
-#if DL_BOARD_COSIME
   j.str("board", "cosime");
-#elif defined(ARDUINO_ARCH_ESP8266)
-  j.str("board", "esp8266");
-#else
-  j.str("board", "esp32");
-#endif
   j.str("mac", dl_station_mac().c_str());
   dl_at_utc(j);
   j.str("clock", boot_time_source_buf);
@@ -1168,7 +1130,7 @@ uint32_t calstat_cmd(std::vector<std::string> vs) {
 
 // Filled by the library's scanner, which is one-shot and starts only when we ask
 // it to (see the ap_scan_on_demand hunk in scripts/patches/h4plugins.patch). It
-// used to run on a permanent 5 s timer armed by _startAP(); on the ESP8266 that
+// used to run on a permanent 5 s timer armed by _startAP(); that
 // took the radio off the AP's channel and heap-allocated the result array over
 // and over, which panicked the device roughly every 12 seconds and made it
 // impossible for a client to finish DHCP. Never call WiFi.scanNetworks() here
@@ -1273,45 +1235,6 @@ static void dl_start_scan(H4AW_HTTPHandler* h){
     // re-measures, having just released whatever the browser left open, so this
     // waits for conditions to actually change rather than repeating the same
     // question faster.
-    // Defragment the only way this allocator allows: delete, do not move.
-    //
-    // umm_malloc never relocates a live block, so there is no compaction to
-    // call - but a block that nothing needs any more is a different matter. A
-    // TIME_WAIT pcb is ~200 bytes lwIP holds purely so a late duplicate segment
-    // cannot be misdelivered to a new connection reusing the same 4-tuple. It
-    // is tiny, and if it lands mid-heap it splits the largest free region in
-    // half. Measured across a single page load:
-    //
-    //   [ap] stations=1 heap=4720 block=3496 tw=0    <- associated, before the page
-    //   [http] done heap=3552 block=1696
-    //   [ap] stations=1 heap=5616 block=2016 tw=1    <- heap UP, block HALVED
-    //
-    // Free heap rose and the largest block still halved, which is fragmentation
-    // and nothing else. That is why the scan floor has been "sometimes
-    // reachable": the achievable block swung between 2016 and 3240 depending on
-    // where one pcb happened to land, and no floor can be right for both.
-    //
-    // The scan is the one operation that needs a large CONTIGUOUS block, and
-    // this is the moment it is about to ask for one. Purging here is bounded and
-    // deliberate: on a private AP with one phone attached, the connection this
-    // protects against reusing does not exist, and the alternative is a scan
-    // that never runs.
-    //
-    // NOTE: this has never yet been observed to do anything. In the one capture
-    // where it could have mattered there were no TIME_WAIT pcbs to purge and the
-    // scan succeeded on its own. Kept because it is cheap, bounded, and fires
-    // only in the moment before a scan - but it is unproven, so do not treat it
-    // as load-bearing.
-    //
-    // ESP8266 only: see the include guard at the top of this file.
-#if defined(ARDUINO_ARCH_ESP8266)
-    for(struct tcp_pcb* p = tcp_tw_pcbs; p; ){
-      struct tcp_pcb* next = p->next;   // tcp_abort unlinks p
-      tcp_abort(p);
-      p = next;
-    }
-#endif
-
     // Stop on "I claimed it", not on "I caught it running".
     //
     // This loop used to exit only via h4pWiFiScanRunning() above, which is
@@ -1429,7 +1352,6 @@ static void dl_send_at_log(H4AW_HTTPHandler* h){
 }
 #endif
 
-#if defined(ARDUINO_ARCH_ESP32)
 // ---------------------------------------------------------------------------
 //  Firmware updates over WiFi, pushed from the PC
 //
@@ -1568,7 +1490,6 @@ static void dl_fw_begin(){
     c.stop();
   });
 }
-#endif
 
 void dl_register_api(){
   // Logo.gif is the only image we still ship; without this the library's MIME
@@ -1645,9 +1566,7 @@ void dl_register_api(){
 #if DL_AT_LOG_BYTES
   h4wifi.on("/api/at", HTTP_GET, dl_send_at_log);              // "/api/at/<n>": prefix match
 #endif
-#if defined(ARDUINO_ARCH_ESP32)
   dl_fw_begin();
-#endif
 
   // No /api/events handler and no push timer: see the note above dl_toast(). The
   // client polls /api/status instead, and server-initiated messages ride along

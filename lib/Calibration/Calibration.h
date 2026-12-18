@@ -144,7 +144,7 @@ class Cal {
     // Sized for the compile-time maximum, not the configured one, so the array
     // is a fixed 3 * 6 * 2 * 3 floats regardless of how many quantities this
     // build ends up using. 360 bytes of that is live for the usual five. Loading
-    // and saving each need a copy of it on the stack, 4 KB in all on the ESP8266.
+    // and saving each need a copy of it on the stack.
     static const size_t MAX_QUANTITIES = 6;
     static const size_t MAX_SENSORS    = 2;
     static const size_t CAL_SLOTS      = 3 * MAX_QUANTITIES * MAX_SENSORS * 3;

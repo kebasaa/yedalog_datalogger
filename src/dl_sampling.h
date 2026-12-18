@@ -59,9 +59,7 @@ void processDataBuffered(void){
     // DL_DUTY_CYCLE build flag - duty cycling is switched on with sleep/1 now,
     // and keying this off the build flag left it at two minutes.
     uint32_t grace = BOOT_GPS_GRACE_MS;
-#if DL_BOARD_COSIME
     if (duty_sleep_enabled) grace = 0;
-#endif
     if ((now_ms - boot_ms) >= grace && activate_rtc_boot_time(now_ms)) {
       gps_time_sane = false;
     } else {
@@ -196,10 +194,8 @@ void processDataBuffered(void){
   // at all, and this firmware cannot tell those apart. Reporting that as 0 would
   // assert something it does not know, so it is left empty - the same convention
   // every other column uses for a reading the hardware could not make.
-#if DL_BOARD_COSIME
   if (dl_ext_power() == DL_PWR_PRESENT) csv_int(row, 1);
   else                                  csv_append_raw(row, ",");
-#endif
 
   valid_sensor_value_count = 0;
   missing_sensor_value_count = 0;
@@ -313,7 +309,6 @@ void processDataBuffered(void){
 #endif
 
 #if USE_SEN0465
-#if DL_BOARD_COSIME
   // Safety net for a warm-up that outlasts the boot probe. Without it an instance
   // that missed the bound stays NAN until an unrelated I2C error happens to fire
   // recoverI2C() - which is how this sensor used to come online at all.
@@ -336,7 +331,6 @@ void processDataBuffered(void){
     // on warm-up and not on an empty connector we will never fill.
     if (missing) sen_reprobe_rounds++;
   }
-#endif
   for (size_t i = 0; i < SEN_COUNT; ++i) {
     int pos = i2c_bus_pos(sen_buses[i]);
     uint32_t t0 = millis();
@@ -425,7 +419,6 @@ void processDataBuffered(void){
     dl_sd_cap_mb  = sd.getCapacityMB();
     dl_sd_free_mb = sd.getFreeMB();
     DL_SAMPLE_HEAP_MARK("sdstat");
-#if DL_BOARD_COSIME
     // Gates duty cycling: the board must not drop its own power until this wake
     // has actually produced a row. Set on WRITE_OK only - a wake that measured
     // but could not write to the card has achieved nothing, and sleeping on it
@@ -445,7 +438,6 @@ void processDataBuffered(void){
       if (duty_retry_timer) h4.cancel(duty_retry_timer);
       duty_retry_timer = h4.once(1, [](){ duty_retry_timer = nullptr; dl_try_sleep(); });
     }
-#endif
   }
   if (write_status != MicroSD::WRITE_OK) sd_status_pending = true;
   if (write_status == MicroSD::WRITE_OK && (!boot_status_written || sd_status_pending)) {
@@ -496,11 +488,9 @@ void processDataBuffered(void){
 
   if (supervisor_restart_pending) {
     Serial.println(F("Supervisor restart after persistent GPS/I2C sensor loss"));
-    write_rtc_restart_record(timestamp_calc_epoch, RTC_REASON_GPS_I2C_HARD_FAULT);
+    dl_persist_clock(timestamp_calc_epoch);
     delay(100);
-#if defined(ARDUINO_ARCH_ESP8266) || defined(ARDUINO_ARCH_ESP32)
     ESP.restart();
-#endif
   }
 }
 

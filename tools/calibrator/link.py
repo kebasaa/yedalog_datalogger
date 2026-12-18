@@ -1,8 +1,8 @@
 """Connection to the logger, on its own thread: over USB, or over its WiFi hotspot.
 
 USB: opened with DTR and RTS held low. Asserting either on open resets the board
-(the ESP32-S3's USB-Serial-JTAG treats them as a reset request, and the ESP8266
-boards wire them to EN and GPIO0), which would end any calibration session in
+(the ESP32-S3's USB-Serial-JTAG treats them as a reset request, and boards with
+a USB-serial bridge wire them to EN and GPIO0), which would end any calibration session in
 progress and throw away its unsaved values.
 
 WiFi (ESP32-S3 loggers, with the PC on the logger's hotspot): commands go to
@@ -44,7 +44,7 @@ def describe(target: str) -> str:
     return f"the WiFi hotspot ({target[len(WIFI_PREFIX):]})" if is_wifi(target) else target
 
 # Espressif native USB first (the COSIME ESP32-S3), then common USB-serial
-# bridges found on ESP8266 boards.
+# bridges found on other boards.
 PREFERRED_VIDS = (0x303A, 0x1A86, 0x10C4)
 
 

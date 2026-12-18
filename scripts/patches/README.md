@@ -23,15 +23,15 @@ than as a mysterious context mismatch.
 
 ## These patches apply to EVERY environment
 
-`extra_scripts` lives in `[common]`, and all five environments —
-`d1_mini_pro`, `nodemcuv2`, `esp32doit-devkit-v1`, `esp32s3-devkitc`, `pico` —
-inherit it. PlatformIO gives each its own `.pio/libdeps/<env>/`, and
+`extra_scripts` lives in `[common]`, and both environments —
+`esp32s3-devkitc` and `esp32s3-devkitc-wifi` — inherit it. PlatformIO gives each its own `.pio/libdeps/<env>/`, and
 `patch_h4.py` patches whichever one is being built. It has no platform check, by
 design.
 
-That matters because most of this work was measured on an ESP8266 with about 7 KB
-of free heap, and a good deal of it is meaningless or harmful anywhere else. **So
-the rule is: fence anything board-specific in the code, not by withholding the
+ESP8266 boards are no longer supported (since 0.5), but the patches still contain
+their `ARDUINO_ARCH_ESP8266` branches, which are no longer compiled. Most of
+this work was measured on an ESP8266 with about 7 KB of free heap, and a good
+deal of it is meaningless or harmful anywhere else. **So the rule is: fence anything board-specific in the code, not by withholding the
 patch.**
 
 ```c
@@ -74,7 +74,7 @@ for a checkout that is not a Git tree.
 For all patches at once, use:
 
 ```powershell
-python scripts/patch_h4.py --deps-root C:\path\to\platformio\libdeps\d1_mini_pro
+python scripts/patch_h4.py --deps-root C:\path\to\platformio\libdeps\esp32s3-devkitc
 ```
 
 The installer uses `git apply --check` before applying and
@@ -126,7 +126,7 @@ fallback-delay, and AP-password edits, it removes only that generated
 PlatformIO download the pristine pinned library and apply `h4plugins.patch`:
 
 ```powershell
-pio run -e d1_mini_pro
+pio run -e esp32s3-devkitc
 ```
 
 The installer never removes a dependency with unknown local changes.
@@ -145,8 +145,8 @@ re-downloads the pristine pinned library, then rebuild so the current patch
 applies to a clean tree:
 
 ```powershell
-Remove-Item -Recurse -Force .pio\libdeps\d1_mini_pro\H4AsyncTCP
-pio run -e d1_mini_pro
+Remove-Item -Recurse -Force .pio\libdeps\esp32s3-devkitc\H4AsyncTCP
+pio run -e esp32s3-devkitc
 ```
 
 Repeat for each library whose patch changed (`H4AsyncTCP`, `H4AsyncWebServer`,
@@ -158,9 +158,9 @@ The installer only *applies* patches; it never produces them. To change what a
 patch does, edit the library sources in place and diff them back out:
 
 ```powershell
-# 1. edit .pio\libdeps\d1_mini_pro\H4Plugins\src\*.cpp, keeping // H4HARDEN: markers
+# 1. edit .pio\libdeps\esp32s3-devkitc\H4Plugins\src\*.cpp, keeping // H4HARDEN: markers
 # 2. diff the whole library tree back into the patch file
-git -C .pio\libdeps\d1_mini_pro\H4Plugins diff > scripts\patches\h4plugins.patch
+git -C .pio\libdeps\esp32s3-devkitc\H4Plugins diff > scripts\patches\h4plugins.patch
 ```
 
 Verify both directions before committing. The reverse check is what makes the
@@ -169,10 +169,10 @@ clone:
 
 ```powershell
 # reverse: must succeed against the tree you just diffed
-git -C .pio\libdeps\d1_mini_pro\H4Plugins apply --reverse --check scripts\patches\h4plugins.patch
+git -C .pio\libdeps\esp32s3-devkitc\H4Plugins apply --reverse --check scripts\patches\h4plugins.patch
 
 # forward: must succeed against a pristine checkout
-git clone .pio\libdeps\d1_mini_pro\H4Plugins $env:TEMP\h4p_test
+git clone .pio\libdeps\esp32s3-devkitc\H4Plugins $env:TEMP\h4p_test
 git -C $env:TEMP\h4p_test checkout .
 git -C $env:TEMP\h4p_test apply --check ..\..\scripts\patches\h4plugins.patch
 ```

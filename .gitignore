@@ -28,3 +28,6 @@ test_analysis/IMPROVEMENTS.md
 /tools/calibrator/*.ini
 __pycache__/
 .pytest_cache/
+
+# H4 patches for Wemos D1 mini / ESP8266 boards, kept for other projects
+/wemos_h4_patches/

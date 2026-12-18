@@ -139,10 +139,6 @@ void format_utc_date(uint32_t epoch, char* dst, size_t dst_size) {
   snprintf(dst, dst_size, "%04u%02u%02u", (unsigned)year, (unsigned)month, (unsigned)day);
 }
 
-uint32_t rtc_record_crc(const RtcRestartRecord& record) {
-  return record.magic ^ record.version ^ record.epoch ^ record.sample_counter ^ record.reason ^ 0xA5A55A5AUL;
-}
-
 // ---------------------------------------------------------------------------
 //  Debug log to the card
 //
@@ -173,13 +169,9 @@ void dl_dbg(const char* fmt, ...) {
   // would stamp identically, and it restarts at every wake - which is itself the
   // evidence that a power cut happened.
   char when[24];
-#if DL_BOARD_COSIME
   uint32_t epoch = 0;
   if (ds3231_present && rtc.read(epoch)) format_utc_timestamp(epoch, when, sizeof(when));
   else strncpy(when, "no-clock", sizeof(when));
-#else
-  strncpy(when, "no-clock", sizeof(when));
-#endif
   when[sizeof(when) - 1] = '\0';
 
   char line[224];
@@ -193,8 +185,8 @@ void dl_dbg(const char* fmt, ...) {
 #define dl_dbg(...) do {} while (0)
 #endif
 
-// Year-range sanity for a clock that did not come from GPS - the ESP8266 RTC
-// record, or the COSIME DS3231. Deliberately the same window the GPS path uses,
+// Year-range sanity for a clock that did not come from GPS - the COSIME
+// DS3231. Deliberately the same window the GPS path uses,
 // so a persisted clock cannot seed the logger with a date that GPS itself would
 // have rejected outright.
 bool is_rtc_epoch_sane(uint32_t epoch) {
@@ -205,43 +197,13 @@ bool is_rtc_epoch_sane(uint32_t epoch) {
   return year >= GPS_YEAR_MIN && year <= GPS_YEAR_MAX;
 }
 
-bool read_rtc_restart_record(RtcRestartRecord& record) {
-#if defined(ARDUINO_ARCH_ESP8266)
-  if (!ESP.rtcUserMemoryRead(RTC_RESTART_OFFSET, (uint32_t*)&record, sizeof(record))) return false;
-  if (record.magic != RTC_RESTART_MAGIC || record.version != RTC_RESTART_VERSION) return false;
-  if (record.crc != rtc_record_crc(record)) return false;
-  return is_rtc_epoch_sane(record.epoch);
-#else
-  (void)record;
-  return false;
-#endif
-}
-
-void write_rtc_restart_record(uint32_t epoch, uint32_t reason) {
-#if defined(ARDUINO_ARCH_ESP8266)
-  if (epoch == 0) return;
-  RtcRestartRecord record;
-  record.magic = RTC_RESTART_MAGIC;
-  record.version = RTC_RESTART_VERSION;
-  record.epoch = epoch;
-  record.sample_counter = sample_counter;
-  record.reason = reason;
-  record.crc = rtc_record_crc(record);
-  ESP.rtcUserMemoryWrite(RTC_RESTART_OFFSET, (uint32_t*)&record, sizeof(record));
-#elif DL_BOARD_COSIME
-  // The DS3231 is the COSIME equivalent of the 8266's RTC user memory, but a
-  // stronger one: user memory survives a watchdog and dies with the rail, the
-  // DS3231 survives both. Same callers, same contract - "this epoch is now
-  // trusted, persist it" - so writing it here means manual settime and the GPS
-  // paths discipline the clock without either of them knowing it exists.
-  (void)reason;
+// This epoch is now trusted: keep it in the battery-backed clock, which survives a
+// restart and a power cut. Manual settime, GPS and the supervisor restart all come
+// through here. Does nothing on a board without a DS3231.
+void dl_persist_clock(uint32_t epoch) {
   if (epoch == 0 || !ds3231_present) return;
   if (!is_rtc_epoch_sane(epoch)) return;       // never persist a date we would reject
   rtc.write(epoch);
-#else
-  (void)epoch;
-  (void)reason;
-#endif
 }
 
 uint32_t gps_epoch_now() {
@@ -272,9 +234,7 @@ bool is_gps_epoch_sane(uint32_t gps_epoch, uint32_t now_ms) {
   return true;
 }
 
-#if DL_BOARD_COSIME
 bool isGPSLocationFresh();
-#endif
 uint32_t calculated_timestamp_epoch(bool gps_time_fresh, bool gps_time_sane_now, uint32_t now_ms, const char** source) {
 #if USE_GPS
   if (gps_time_fresh && gps_time_sane_now) {
@@ -292,22 +252,18 @@ uint32_t calculated_timestamp_epoch(bool gps_time_fresh, bool gps_time_sane_now,
     last_fresh_gps_epoch = gps_epoch;
     last_fresh_gps_millis = now_ms;
     last_fresh_gps_epoch_valid = true;
-#if DL_BOARD_COSIME
     // Push GPS time into the battery-backed clock, so the next boot starts with a
-    // real date instead of waiting for a fix. Fenced to COSIME on purpose: the
-    // 8266 persists to RTC user memory only on manual settime and on the hard
-    // fault path, and widening that is a separate decision from adding a DS3231.
+    // real date instead of waiting for a fix.
     //
     // Only on a POSITION fix. A u-blox reports time from its first satellite,
     // before it has a solution, and that time can be seconds out - good enough
     // to stamp a row, not to set the clock every later row is stamped from.
     if (isGPSLocationFresh() &&
         (!rtc_ever_synced || (uint32_t)(now_ms - rtc_last_sync_ms) >= RTC_SYNC_INTERVAL_MS)) {
-      write_rtc_restart_record(gps_epoch, RTC_REASON_GPS_SYNC);
+      dl_persist_clock(gps_epoch);
       rtc_ever_synced = true;
       rtc_last_sync_ms = now_ms;
     }
-#endif
     strncpy(boot_time_source_buf, "gps", sizeof(boot_time_source_buf) - 1);
     boot_time_source_buf[sizeof(boot_time_source_buf) - 1] = '\0';
     if (source) *source = "gps";
@@ -323,27 +279,15 @@ uint32_t calculated_timestamp_epoch(bool gps_time_fresh, bool gps_time_sane_now,
 }
 
 uint32_t heap_free_now() {
-#if defined(ARDUINO_ARCH_ESP32)
   return _HAL_freeHeap(MALLOC_CAP_INTERNAL);
-#else
-  return _HAL_freeHeap();
-#endif
 }
 
 uint32_t heap_max_block_now() {
-#if defined(ARDUINO_ARCH_ESP32)
   return _HAL_maxHeapBlock(MALLOC_CAP_INTERNAL);
-#else
-  return _HAL_maxHeapBlock();
-#endif
 }
 
 uint32_t heap_min_block_now() {
-#if defined(ARDUINO_ARCH_ESP32)
   return _HAL_minHeapBlock(MALLOC_CAP_INTERNAL);
-#else
-  return _HAL_minHeapBlock();
-#endif
 }
 
 uint32_t i2c_slow_total() {
@@ -374,12 +318,8 @@ void build_data_header() {
 #if USE_BATTERY
   csv_append_raw(header, "bat.mV,bat.perc,");
 #endif
-  // Column order here MUST match processDataBuffered() exactly. COSIME only: the
-  // ESP8266 has no power-good input, so adding the column there would be a field
-  // that is always the same value.
-#if DL_BOARD_COSIME
+  // Column order here MUST match processDataBuffered() exactly.
   csv_append_raw(header, "pwr.ext,");
-#endif
 
   // Type-major: for each sensor type, one column group per instance, suffixed
   // with the multiplexer channel (.b<N>). This order MUST match the data-row
@@ -442,25 +382,17 @@ void build_data_header() {
 // ---------------------------------------------------------------------------
 //  I2C bus health
 //
-//  The ESP8266 bit-bangs I2C in software, so every bit-wait can burn up to the
-//  clock-stretch limit while a slave holds SCL low. Three of the sensor drivers
-//  (SparkFun_I2C_GPS, DFRobot_MultiGasSensor and Adafruit_I2CDevice) call
-//  Wire.begin() from their own init(), and twi_init() resets that limit to the
-//  150 ms core default every time - so setting it once next to the first
-//  Wire.begin() achieves nothing by the time sampling starts. It has to be
-//  re-applied after the LAST sensor has initialised, and after every recovery.
+//  Three of the sensor drivers (SparkFun_I2C_GPS, DFRobot_MultiGasSensor and
+//  Adafruit_I2CDevice) call Wire.begin() from their own init(), so the limit is
+//  applied again after the LAST sensor has initialised, and after every recovery.
 // ---------------------------------------------------------------------------
 void dl_i2c_apply_limits() {
-#if defined(ARDUINO_ARCH_ESP8266)
-  Wire.setClockStretchLimit(I2C_CLOCK_STRETCH_US);
-#elif defined(ARDUINO_ARCH_ESP32)
-  // Same problem, different API. ESP32 Wire has no clock-stretch limit; what it
+  // ESP32 Wire has no clock-stretch limit; what it
   // has is a transaction timeout, defaulting to 50 ms (Wire.cpp: _timeOutMillis).
   // The SCD30 legitimately holds SCL for up to 150 ms, so with the default a
   // stretching sensor is reported as ABSENT rather than slow - which is exactly
   // how it presents: a fast NACK sweep that finds nothing.
   Wire.setTimeOut((uint16_t)(I2C_CLOCK_STRETCH_US / 1000));
-#endif
 }
 
 // Clock a slave off the bus if it is mid-transaction, then issue a STOP.
@@ -469,14 +401,9 @@ void dl_i2c_apply_limits() {
 // ESP resets, its sensors do not - and only removing power clears it.
 // Returns false if the bus is still unusable afterwards.
 bool dl_i2c_bus_recover() {
-  // Bit-banged recovery has to use the same pins the peripheral does. SDA/SCL are
-  // core macros that happen to be right on both boards, but on COSIME they are
-  // right by coincidence rather than by configuration - name them explicitly.
-#if DL_BOARD_COSIME
+  // Bit-banged recovery has to use the same pins the peripheral does. The core's
+  // SDA/SCL macros are right only by coincidence - name the pins explicitly.
   const uint8_t sda_pin = DL_PIN_SDA, scl_pin = DL_PIN_SCL;
-#else
-  const uint8_t sda_pin = SDA, scl_pin = SCL;
-#endif
   pinMode(sda_pin, INPUT_PULLUP);
   pinMode(scl_pin, INPUT_PULLUP);
   delayMicroseconds(5);
@@ -508,9 +435,7 @@ bool dl_i2c_bus_recover() {
 // Full bus reset: unstick, re-init the peripheral, restore the stretch limit.
 bool dl_i2c_bus_reset() {
   bool ok = dl_i2c_bus_recover();
-#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2040)
   Wire.end();
-#endif
   dl_wire_begin();
   dl_i2c_apply_limits();
   return ok;
@@ -727,9 +652,8 @@ bool activate_rtc_boot_time(uint32_t now_ms) {
   last_fresh_gps_epoch_valid = true;
   gps_boot_locked = true;
   boot_time_from_rtc = true;
-  // "rtc" on the 8266 (RTC user memory - survives a watchdog, not a power cut),
-  // "ds3231" on COSIME (survives both). Kept distinct so old CSVs stay readable
-  // and a reader can tell the two guarantees apart.
+  // "ds3231" on COSIME. Older CSVs can say "rtc": the ESP8266's clock memory,
+  // which did not survive a power cut.
   strncpy(boot_time_source_buf, DL_RTC_SOURCE_NAME, sizeof(boot_time_source_buf) - 1);
   boot_time_source_buf[sizeof(boot_time_source_buf) - 1] = '\0';
   format_utc_date(rtc_boot_epoch + ((now_ms - boot_ms) / 1000UL), last_valid_gps_date, sizeof(last_valid_gps_date));

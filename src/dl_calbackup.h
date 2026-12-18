@@ -26,18 +26,10 @@ static char dl_calbk_file[32];      // cal_backup_XXXXXX.dat
 static char dl_calbk_new[32];       // cal_backup_XXXXXX.new
 
 static uint32_t dl_hardware_id(){
-#if defined(ARDUINO_ARCH_ESP8266)
-  return ESP.getChipId();                                 // last 3 bytes of the MAC
-#elif defined(ARDUINO_ARCH_ESP32)
   // getEfuseMac() holds the MAC's first byte lowest. Put its last three bytes in
   // reading order, so the name matches the end of the MAC that calinfo prints.
   uint64_t m = ESP.getEfuseMac();
   return ((uint32_t)(m >> 24) & 0xFF) << 16 | ((uint32_t)(m >> 32) & 0xFF) << 8 | ((uint32_t)(m >> 40) & 0xFF);
-#else
-  uint32_t id = 0;
-  for(const char* p = rp2040.getChipID(); *p; p++) id = id * 31 + (uint8_t)*p;
-  return id & 0xFFFFFF;
-#endif
 }
 
 static Cal::LineSource dl_calbk_source(const char* name){

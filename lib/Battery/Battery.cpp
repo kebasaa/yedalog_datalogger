@@ -21,28 +21,18 @@ bool Battery::init(void){
 }
 
 bool Battery::is_battery_present(void){
-  // A voltage test, not a raw-count test. The raw scale differs between a 10-bit
-  // 8266 and a 12-bit S3, so a threshold expressed in counts means two different
-  // voltages on the two boards.
+  // A voltage test, not a raw-count test. The raw scale differs between ADCs, so a threshold expressed in counts means different
+  // voltages on different boards.
   float mv = read_mV();
   batteryPresent = (mv >= _absentMv);
   return(batteryPresent);
 }
     
 float Battery::read_mV(void){
-#if defined(ARDUINO_ARCH_ESP32)
-  // Do NOT port the 8266 arithmetic. That line folds a 10-bit ADC, the Wemos
-  // 220k/100k divider and a 4.2 V full scale into a single constant, and none of
-  // those hold here: the S3 ADC is 12-bit and its front end is 0-3.3 V through a
-  // nonlinear 11 dB attenuator.
-  //
   // analogReadMilliVolts() applies the chip factory calibration and returns
   // millivolts AT THE PIN, sidestepping both the resolution and the attenuator
   // curve. Multiply by the divider ratio and the answer is the cell voltage.
   return analogReadMilliVolts(analogPin) * _divider;
-#else
-  return (analogRead(analogPin) / 1024.0 * 4200) * _divider;   // _divider is 1.0 here
-#endif
 }
 
 float Battery::battery_mV(void){

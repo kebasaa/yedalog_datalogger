@@ -33,7 +33,7 @@ bool MicroSD::_add_used(SdFile& dir, uint32_t clusterBytes, uint64_t& used, uint
   SdFile entry;
   while (entry.openNext(&dir, O_READ)) {
     if (entry.isDir()) {
-      // Every level costs stack, which the ESP8266 has little of.
+      // Every level costs stack.
       if (depth < 5 && !_add_used(entry, clusterBytes, used, depth + 1)) return false;
     } else {
       used += (entry.fileSize() + clusterBytes - 1) / clusterBytes * clusterBytes;

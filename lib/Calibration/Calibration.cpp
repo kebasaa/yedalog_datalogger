@@ -264,7 +264,7 @@ bool Cal::restore(const LineSource& source){
 // the previous values or the new ones, never half of each. The new file is
 // written, read back and checksum-verified, and only then replaces the old one.
 // noinline: its snapshot must be off the stack again before the second copy is
-// written, which needs the SD library's share of a 4 KB stack on the ESP8266.
+// written, which needs stack for the SD library.
 __attribute__((noinline)) bool Cal::_persist_internal(){
   if(!_storage_ready){ return false; }
   if(!_write_file(CAL_FILE_NEW)){
@@ -583,10 +583,8 @@ float Cal::read_calibration_var(String dataType, String calType, String currentG
   if((currentGas == "All") || (currentSensor == -9999)){
     return(float(NAN));
   }
-  // No tracing here. This is called dozens of times per /api/cal request, and on
-  // an ESP8266 every Serial.print blocks the cooperative H4 loop until the UART
-  // has drained - at 115200 baud, during exactly the window a page transfer may
-  // be in flight. E.g., sen_h2o_1_zero
+  // No tracing here. This is called dozens of times per /api/cal request, and
+  // a Serial.print can block the cooperative H4 loop. E.g., sen_h2o_1_zero
   return(read_var(dataType + "_" + currentGas + "_" + String(currentSensor) + "_" + calType));
 }
 

@@ -2,6 +2,13 @@
 
 ## 0.5
 
+### COSIME is the only supported board
+
+The build targets `d1_mini_pro` (Wemos D1 mini), `nodemcuv2`, `pico` and
+`esp32doit-devkit-v1`, and the code only they used, are gone. `pio run` without a
+target builds the COSIME firmware (`esp32s3-devkitc`). For the other boards, use
+version 0.2.
+
 ### CO₂ on sleeping COSIME loggers
 
 **CO₂ values of 0.00 from sleeping loggers are not measurements.** A duty-cycled
@@ -257,8 +264,6 @@ ESP32-S3 loggers (COSIME) no longer need a cable for either.
   that used to reach only the USB port are kept by the logger, numbered (the
   last 16 KB, with its messages), and fetched from the new `GET /api/at/<n>`
   about once a second. Everything works as over USB.
-- ESP8266 loggers are unchanged: they update and calibrate over USB only, as
-  the 16 KB log would take most of their free memory.
 
 ### YedaCalibrator follows every quantity at once
 

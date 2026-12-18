@@ -31,14 +31,14 @@ public:
   MicroSD();
   /**
    * Initialize the SD card. Returns true on success.
-   * chipSelect: CS pin (default D8 on Wemos D1 Mini).
+   * chipSelect: CS pin.
    * spiSpeed: SPI clock speed in Hz (use SD_SCK_MHZ macro).
    */
   bool init(uint8_t chipSelect = 15, uint32_t spiSpeed = SD_SCK_MHZ(50));
 
   /**
    * Get approximate SD card capacity in MB.
-   * Note: free space calculation via cluster scanning is too slow on ESP8266.
+   * Note: free space calculation via cluster scanning is slow.
    */
   float getCapacityMB();
   

@@ -1,24 +1,13 @@
 #pragma once
 // ============================================================================
-//  Board abstraction: pins and per-board constants
+//  The COSIME baseboard (ESP32-S3): pins, constants and power switching
 //
-//  Everything that differs between the Wemos D1 mini (ESP8266) and the COSIME
-//  baseboard (ESP32-S3) lives here. The rest of the project asks this header
-//  rather than testing ARDUINO_ARCH_* inline, following the same pattern as
-//  heap_free_now() / heap_max_block_now() in dl_core.h.
-//
-//  Selected by -DDL_BOARD_COSIME=1 in platformio.ini. Absent, everything below
-//  resolves to exactly what the ESP8266 build has always used, so that build is
-//  unchanged by the existence of this file.
+//  The only supported board. A port to another one starts here.
 // ============================================================================
 
 #include <Arduino.h>
 #include <Wire.h>       // dl_wire_begin()
 #include <SPI.h>        // dl_spi_begin()
-
-#ifndef DL_BOARD_COSIME
-#define DL_BOARD_COSIME 0
-#endif
 
 // Duty cycling is milestone 5. Milestone 3 ports the logger always-on, so that a
 // misbehaving sensor is unambiguously a sensor and not the power scheme.
@@ -26,7 +15,6 @@
 #define DL_DUTY_CYCLE 0
 #endif
 
-#if DL_BOARD_COSIME
 // ---------------------------------------------------------------- COSIME ----
 // Pin numbers read out of pcb/baseboard/kicad/COSIME.kicad_pcb, not guessed.
 // They happen to match the ESP32-S3 Arduino variant defaults exactly (SDA=8,
@@ -70,18 +58,6 @@
 #define DL_LATCH_ACTIVE  HIGH
 
 #define DL_RTC_SOURCE_NAME "ds3231"
-#else
-// ------------------------------------------------------ Wemos D1 mini -------
-// The 8266 build has exactly two pin constants and inherits the rest from the
-// core: SDA/SCL are core macros (D2/D1) and the SD card uses the default SPI.
-// Reproduced here so both boards are described in one place.
-#define DL_PIN_SD_CS     15     // D8
-#define DL_PIN_BATT      A0
-#define DL_BATT_DIVIDER   1.0f  // the divider is folded into the 4200 mV constant
-#define DL_BATT_ABSENT_MV 1025  // == the historic raw<250 threshold, in mV
-
-#define DL_RTC_SOURCE_NAME "rtc"
-#endif
 
 // Debug log to dbg.csv on the card. Set to 0 in platformio.ini for a production
 // build: at 1 every logged event costs an open/append/flush/close on the SD card,
@@ -92,12 +68,12 @@
 #endif
 
 // How long to wait for a first GPS fix before falling back to the persisted clock.
-// Two minutes is right for an always-on 8266 that has all the time in the world.
+// Two minutes is right for an always-on logger that has all the time in the world.
 // It becomes 0 on a duty-cycled COSIME, where a wake is shorter than the grace
 // period and the fallback would otherwise never fire - which is the whole reason a
 // unit with no GPS currently never logs at all.
 #ifndef DL_BOOT_GPS_GRACE_MS
-#if DL_BOARD_COSIME && DL_DUTY_CYCLE
+#if DL_DUTY_CYCLE
 #define DL_BOOT_GPS_GRACE_MS 0
 #else
 #define DL_BOOT_GPS_GRACE_MS 120000
@@ -122,12 +98,11 @@
 //
 //  This has to happen before anything else can go wrong, and setup() is not
 //  available: H4 defines it (H4.cpp:392) and calls the weak h4setup() from there.
-//  initVariant() is the only earlier hook, declared weak by both cores
+//  initVariant() is the only earlier hook, declared weak by the core
 //  (esp32-hal-misc.c:222, called from initArduino() at :308) and running after
 //  init() - so the GPIO HAL is up - but before the Arduino task and before any
-//  constructor of ours. On the ESP8266 the core's empty version is used.
+//  constructor of ours.
 // ---------------------------------------------------------------------------
-#if DL_BOARD_COSIME
 extern "C" void initVariant() {
   pinMode(DL_PIN_LATCH, OUTPUT);
   digitalWrite(DL_PIN_LATCH, DL_LATCH_ACTIVE);
@@ -157,16 +132,10 @@ extern "C" void initVariant() {
   pinMode(DL_PIN_GPS2_PWR, OUTPUT);
   digitalWrite(DL_PIN_GPS2_PWR, LOW);
 }
-#endif
 
-// Bring up I2C on the right pins. The 8266 has always used the core defaults and
-// keeps doing so; passing pins there would change nothing but adds a way to be wrong.
+// Bring up I2C on the right pins.
 inline void dl_wire_begin() {
-#if DL_BOARD_COSIME
   Wire.begin(DL_PIN_SDA, DL_PIN_SCL);
-#else
-  Wire.begin();
-#endif
 }
 
 // The TCA9548A address is GPIO-selected on COSIME rather than strapped. Scanning
@@ -174,31 +143,25 @@ inline void dl_wire_begin() {
 // property of the module the schematic does not show. Drive them, so 0x70 is a
 // decision rather than luck.
 inline void dl_mux_address_begin() {
-#if DL_BOARD_COSIME
   pinMode(DL_PIN_MUX_A0, OUTPUT); digitalWrite(DL_PIN_MUX_A0, LOW);
   pinMode(DL_PIN_MUX_A1, OUTPUT); digitalWrite(DL_PIN_MUX_A1, LOW);
   pinMode(DL_PIN_MUX_A2, OUTPUT); digitalWrite(DL_PIN_MUX_A2, LOW);
-#endif
 }
 
-// The SD card is on the default SPI bus on the 8266. On the S3 nothing is default -
+// On the S3 no SPI bus is the default one -
 // SdFat would silently drive whatever the core picked - so name the pins.
 inline void dl_spi_begin() {
-#if DL_BOARD_COSIME
   SPI.begin(DL_PIN_SD_SCK, DL_PIN_SD_MISO, DL_PIN_SD_MOSI, DL_PIN_SD_CS);
-#endif
 }
 
 // ADC front end. A 4.2 V cell reads 2.1 V at the pin, above the 1.1 V full scale of
 // the default 0 dB attenuation, so without this every reading pins at maximum.
 inline void dl_adc_begin() {
-#if DL_BOARD_COSIME
   analogSetPinAttenuation(DL_PIN_BATT, ADC_11db);
-#endif
 }
 
 // The Qwiic GPS connector's ground is switched by a low-side FET on COSIME, so the
-// GPS is dead until this is asserted. On the 8266 the GPS is simply always powered.
+// GPS is dead until this is asserted.
 //
 // NOTHING CALLS THIS WITH false ON THIS BOARD REVISION, and that is deliberate -
 // see the reasoning in initVariant() above. The signature is kept because a
@@ -206,12 +169,8 @@ inline void dl_adc_begin() {
 // possible, at which point scheduling can start using it. Until then GPIO17 is
 // asserted once, at reset, and left alone.
 inline void dl_gps_power(bool on) {
-#if DL_BOARD_COSIME
   pinMode(DL_PIN_GPS_PWR, OUTPUT);
   digitalWrite(DL_PIN_GPS_PWR, on ? HIGH : LOW);
-#else
-  (void)on;
-#endif
 }
 
 // J11, the UART GPS. Switched for real, unlike J12 above: nothing else shares
@@ -227,12 +186,8 @@ inline void dl_gps_power(bool on) {
 //
 // Callers float the UART pins (GPS::end()) BEFORE switching off.
 inline void dl_gps_uart_power(bool on) {
-#if DL_BOARD_COSIME
   pinMode(DL_PIN_GPS2_PWR, OUTPUT);
   digitalWrite(DL_PIN_GPS2_PWR, on ? HIGH : LOW);
-#else
-  (void)on;
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -245,26 +200,17 @@ inline void dl_gps_uart_power(bool on) {
 //
 //  U1's PG output is OPEN DRAIN and active low - it pulls down when external
 //  power is good and floats otherwise - so the pin needs a pull-up and the sense
-//  is inverted. Tri-state rather than bool, because "this board has no such pin"
-//  is a different answer from "no external power", and the ESP8266 must be able
-//  to say so instead of reporting a convincing false.
+//  is inverted.
 // ---------------------------------------------------------------------------
 enum dl_power_state : int8_t {
-  DL_PWR_UNKNOWN = -1,   // no power-good input on this board
   DL_PWR_ABSENT  =  0,
   DL_PWR_PRESENT =  1
 };
 
 inline void dl_ext_power_begin() {
-#if DL_BOARD_COSIME
   pinMode(DL_PIN_PG, INPUT_PULLUP);
-#endif
 }
 
 inline dl_power_state dl_ext_power() {
-#if DL_BOARD_COSIME
   return digitalRead(DL_PIN_PG) == LOW ? DL_PWR_PRESENT : DL_PWR_ABSENT;
-#else
-  return DL_PWR_UNKNOWN;
-#endif
 }

@@ -304,8 +304,7 @@ function renderStatus(s) {
     if ('pwr' in s) {
       power.push(['External power', s.pwr === 1 ? 'connected' : '—']);
     }
-    /* Scheduling hardware is board-specific, so the tab only appears when the
-       logger actually reports it. One page serves both boards. The fields are
+    /* The tab only appears when the logger reports its schedule. The fields are
        only refilled while the user is not editing them, or typing would fight
        the status poll. */
     if (s.sched) {

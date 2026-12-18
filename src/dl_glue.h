@@ -45,14 +45,9 @@ void h4_gvPersist(void){
 #include <stdarg.h>
 #include <string.h>
 
-// Default I2C bus on D2=SDA, D1=SCL
 #include <Wire.h>
 
 //H4P_SerialLogger h4sl;
 //H4P_PinMachine h4gm; // For buttons
 
-#ifdef ARDUINO_ARCH_ESP8266
-#define BIG_SIZE 500
-#else
 #define BIG_SIZE 13000
-#endif

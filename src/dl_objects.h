@@ -9,12 +9,10 @@ char* dev_name = "Datalogger";
 #if H4P_USE_WIFI_AP
 String wifitype = "WIFI: AP mode";
 H4P_WiFi h4wifi(dev_name);
-#if DL_BOARD_COSIME
 // The radio stays off until the WiFi button asks for it. Set here because H4
 // starts its services before h4setup(): setting it there was too late, and the
 // radio spent every wake trying to join the placeholder network "h4".
 static const bool dl_ap_manual_set = (h4wifi.apManual = true);
-#endif
 #else
 String wifitype = "WIFI: Client mode";
 H4P_WiFi h4wifi(WIFI_SSID, WIFI_PASS, dev_name);
@@ -89,10 +87,8 @@ Battery bat;
 GPS gps(nullptr, 0);
 #endif
 
-// Battery-backed clock. COSIME only - the Wemos has no such part and keeps using
-// the ESP8266 RTC user memory instead. Like the GPS it is on the main I2C bus,
+// Battery-backed clock. It is on the main I2C bus,
 // beside the multiplexer rather than behind it.
-#if DL_BOARD_COSIME
 # include <DS3231.h>
 DS3231 rtc;
 bool ds3231_present = false;
@@ -230,9 +226,6 @@ const char* const DL_GV_SHORT_BOOTS = "shortboots";
 const uint32_t DL_SHORT_BOOT_S      = 30;   // survive this long and the count clears
 const int      DL_SHORT_BOOT_LIMIT  = 3;    // this many in a row triggers safe mode
 bool dl_safe_mode = false;
-// Used from the shared (both-boards) GPS block, so it needs a compile-time
-// spelling that exists everywhere. On the 8266 this folds to a constant false and
-// the generated code is identical to having no safe mode at all.
 #define DL_IN_SAFE_MODE dl_safe_mode
 const uint32_t DL_GPS_HOURS_DEFAULT   = 24;
 const uint32_t DL_GPS_WINDOW_MAX_MS   = 300000;    // give up on a fix after 5 min
@@ -267,7 +260,6 @@ const uint32_t DL_ALWAYS_ON_BELOW_S = 3;
 const uint32_t DL_WARMUP_MARGIN_S   = 15;   // start-up, a late CO2 reading, writing the row
 uint32_t log_interval_s = MEASUREMENT_INTERVAL;
 H4_TIMER sample_timer = nullptr;
-#endif
 
 // How long a calibration step averages, in seconds: one reading a second.
 // calavg/<s>; kept across restarts. The default is the 10 s it always was.
@@ -436,7 +428,7 @@ const uint32_t CRITICAL_SENSOR_LOSS_SAMPLES = 45;
 const uint32_t GPS_I2C_HARD_FAULT_SAMPLES = 6;
 const uint32_t SUPERVISOR_MIN_UPTIME_MS = 600000UL;
 const uint32_t SUPERVISOR_RESTART_COOLDOWN_MS = 1800000UL;
-// From dl_board.h. 120 s on the always-on 8266, which has all the time in the
+// From dl_board.h. 120 s on an always-on logger, which has all the time in the
 // world to wait for a first fix. It becomes 0 on a duty-cycled COSIME, where a
 // whole wake is shorter than the grace period - so the persisted-clock fallback
 // would never fire and a unit with no GPS would never log at all.
@@ -461,7 +453,6 @@ const uint32_t GPS_REPROBE_MS = 60000;
 // With SEN0465_BUSES declaring 0 and 1 while only 0 is fitted, that is the single
 // largest term in boot time - it was 5 s before this was measured. Narrowing the
 // *_BUSES lists to the hardware actually present is worth more than tuning this.
-#if DL_BOARD_COSIME
 const uint32_t SEN_BOOT_PROBE_TIMEOUT_MS  = 1000;
 const uint32_t SEN_BOOT_PROBE_INTERVAL_MS = 100;
 // Safety net for a warm-up longer than the bound above. Rate-limited so the three
@@ -479,7 +470,6 @@ uint32_t sen_last_reprobe_ms = 0;
 // regardless - that is the real source, and narrowing SEN0465_BUSES is its fix.
 const uint8_t  SEN_REPROBE_MAX_ROUNDS = 3;
 uint8_t sen_reprobe_rounds = 0;
-#endif
 
 const uint32_t BOOT_GPS_GRACE_MS = DL_BOOT_GPS_GRACE_MS;
 const uint16_t GPS_YEAR_MIN = 2026;
@@ -566,33 +556,12 @@ uint32_t i2c_recovery_count[MAX_I2C_BUSES] = {0};
 uint32_t i2c_last_recovery_ms[MAX_I2C_BUSES] = {0};
 bool i2c_recovery_status_pending = false;
 
-struct RtcRestartRecord {
-  uint32_t magic;
-  uint32_t version;
-  uint32_t epoch;
-  uint32_t sample_counter;
-  uint32_t reason;
-  uint32_t crc;
-};
-
-const uint32_t RTC_RESTART_MAGIC = 0xDACE2026UL;
-const uint32_t RTC_RESTART_VERSION = 1;
-const uint32_t RTC_RESTART_OFFSET = 64;
-const uint32_t RTC_REASON_GPS_I2C_HARD_FAULT = 1;
-// A clock set by hand from the web UI. Distinct from the fault code above so the
-// stored record still says why it was written; the reason is carried through to
-// the CSV, and reusing 1 would report a hardware fault that never happened.
-const uint32_t RTC_REASON_MANUAL_TIME = 2;
-const uint32_t RTC_REASON_GPS_SYNC = 3;
-
 // Disciplining the battery-backed clock from GPS. Once per boot when GPS first
 // comes good, then no more than daily: a DS3231 drifts by a couple of minutes a
 // YEAR, so anything more often is I2C traffic in the sampling path for nothing.
-#if DL_BOARD_COSIME
 const uint32_t RTC_SYNC_INTERVAL_MS = 86400000UL;   // 24 h
 uint32_t rtc_last_sync_ms = 0;
 bool rtc_ever_synced = false;
-#endif
 
 struct CsvBuffer {
   char* buf;

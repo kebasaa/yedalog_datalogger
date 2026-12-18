@@ -54,22 +54,20 @@
 #define DL_POWER_NAP 1
 #endif
 
-#if DL_BOARD_COSIME && DL_POWER_NAP
+#if DL_POWER_NAP
 #include <esp_sleep.h>
 #include <driver/gpio.h>
 #endif
 
 // 80 MHz is the slowest clock the radio and the peripherals run at unchanged.
 void dl_power_cpu(bool fast){
-#if defined(ARDUINO_ARCH_ESP32) && DL_POWER_SLOW_CPU
+#if DL_POWER_SLOW_CPU
   uint32_t mhz = fast ? 240 : 80;
   if(getCpuFrequencyMhz() != mhz) setCpuFrequencyMhz(mhz);
 #else
   (void)fast;
 #endif
 }
-
-#if defined(ARDUINO_ARCH_ESP8266) || defined(ARDUINO_ARCH_ESP32)
 
 const uint32_t DL_POWER_WINDOW_US = 10000000UL;   // idle % is measured over this
 
@@ -80,26 +78,18 @@ static int8_t   dl_power_idle_pct = -1;  // over the last full window, -1 before
 
 static bool dl_power_radio_asleep(){
   if(WiFi.getMode() != WIFI_STA) return false;
-#if defined(ARDUINO_ARCH_ESP8266)
-  return WiFi.getSleepMode() != WIFI_NONE_SLEEP;
-#else
   return WiFi.getSleep() != WIFI_PS_NONE;
-#endif
 }
 
 // Station mode only: the hotspot cannot sleep, and a radio that is off stays off.
 static void dl_power_radio(bool sleep){
   if(WiFi.getMode() != WIFI_STA || dl_power_radio_asleep() == sleep) return;
-#if defined(ARDUINO_ARCH_ESP8266)
-  WiFi.setSleepMode(sleep ? WIFI_MODEM_SLEEP : WIFI_NONE_SLEEP);
-#else
   WiFi.setSleep(sleep ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
-#endif
 }
 
 static bool dl_power_quiet(){ return (uint32_t)(millis() - dl_power_used_ms) >= DL_POWER_AWAKE_MS; }
 
-#if DL_BOARD_COSIME && DL_POWER_NAP
+#if DL_POWER_NAP
 // Sleep until shortly before the sample is due. The sensors stay powered.
 static void dl_power_nap(){
   static bool done = false;              // one nap per wake
@@ -153,7 +143,7 @@ void h4UserLoop(){
   // buffer on the calibrator's command bursts.
   if(Serial.available()) return;
 
-#if DL_BOARD_COSIME && DL_POWER_NAP
+#if DL_POWER_NAP
   dl_power_nap();
 #endif
 
@@ -202,12 +192,3 @@ uint32_t power_cmd(std::vector<std::string> vs){
   dl_notify("%s", b);
   return H4_CMD_OK;
 }
-
-#else   // boards this has not been tried on keep H4's behaviour
-void dl_power_begin(){}
-uint32_t power_cmd(std::vector<std::string> vs){
-  (void)vs;
-  dl_notify("power is not available on this board");
-  return H4_CMD_OK;
-}
-#endif

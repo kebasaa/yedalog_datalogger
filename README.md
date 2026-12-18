@@ -6,7 +6,7 @@
 
 # Yedalog: Asynchronous datalogger
 
-Yedalog is an asynchronous datalogger using ESP8266 or ESP32 for logging
+Yedalog is an asynchronous datalogger for the COSIME board (ESP32-S3), logging
 scientific sensors to MicroSD
 
 ## Offline dashboard
@@ -34,7 +34,7 @@ in the field to a desktop browser, and follows your system's light or dark
 theme.
 
 For a full calibration with a live plot and a record kept on the PC, use
-**YedaCalibrator**, over USB or, on an ESP32-S3 logger, over its WiFi hotspot:
+**YedaCalibrator**, over USB or over the logger's WiFi hotspot:
 download `YedaCalibrator-<version>-win64.zip` from
 the [releases](https://github.com/kebasaa/yedalog_datalogger/releases), unpack it
 anywhere and double-click `YedaCalibrator.exe`. See
@@ -45,12 +45,12 @@ anywhere and double-click `YedaCalibrator.exe`. See
 > well as the firmware:
 >
 > ```bash
-> pio run -e d1_mini_pro -t upload -t uploadfs
+> pio run -e esp32s3-devkitc -t upload -t uploadfs
 > ```
 
 ### Firmware updates over WiFi
 
-An ESP32-S3 logger (COSIME) can take new firmware over WiFi as well as over USB.
+The logger can take new firmware over WiFi as well as over USB.
 The first firmware with this has to go on over USB once. Then:
 
 1. Press the logger's WiFi button to start its hotspot.
@@ -76,12 +76,11 @@ network.
 
 On a network the logger has joined, add `--upload-port <its address>`. There,
 anyone on the same network can update it. The filesystem (`uploadfs`) goes over
-USB only. The ESP8266 boards update over USB only: they have too little memory
-to spare.
+USB only.
 
-GPS is connected directly to the I2C bus. Its reader is deliberately separate
-from the TCA9548A channels; do not pass the multiplexer to the GPS constructor
-unless the hardware wiring changes.
+The GPS is a u-blox M8N on connector J11 (`Ext_2`), read over a serial line
+(38400 baud), not over I2C. The logger switches its power and turns it on only
+when it needs a fix.
 
 Sensor & logger testing in the field
 
@@ -104,7 +103,7 @@ Connect at **115200 baud** (`monitor_speed` in `platformio.ini`; the firmware
 takes the same value through `PROJ_BAUD_RATE`):
 
 ```bash
-pio device monitor -e d1_mini_pro
+pio device monitor -e esp32s3-devkitc
 ```
 
 On the COSIME board, a USB cable plugged in while a sleeping logger is awake for
@@ -438,7 +437,7 @@ actually watching a value.
 For programs driving a calibration over USB, such as
 [`tools/calibrator`](tools/calibrator/README.md). Each command answers with one
 line `@<type> <JSON>`, so a program can pick it out of everything else the
-console prints. Missing values are `null`. On an ESP32-S3 the same lines can be
+console prints. Missing values are `null`. The same lines can be
 fetched over WiFi with [`GET /api/at/<n>`](#the--lines-over-wifi).
 
 | Command | Reply |
@@ -569,14 +568,14 @@ which are also handy for scripted monitoring:
 | `GET /api/events` | The same payload once a second, as a server-sent event stream |
 | `GET /api/cal` | Stored calibration coefficients, as JSON |
 | `GET /api/wifi/scan` | Networks the logger can see (access-point mode only) |
-| `GET /api/at/<n>` | The `@` lines and messages from line `<n>` on (ESP32-S3 only, see below) |
+| `GET /api/at/<n>` | The `@` lines and messages from line `<n>` on (see below) |
 
 #### The `@` lines over WiFi
 
 `/rest` returns only a command's messages, and only those printed while it runs.
 The [machine-readable `@` lines](#machine-readable-replies) go to USB, and a
-calibration step's results arrive seconds after its command has returned. So an
-ESP32-S3 logger also keeps its last 16 KB of `@` lines and messages, numbered, and
+calibration step's results arrive seconds after its command has returned. So the
+logger also keeps its last 16 KB of `@` lines and messages, numbered, and
 serves them at `GET /api/at/<n>`, as plain text:
 
 ```
