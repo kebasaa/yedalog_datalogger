@@ -114,6 +114,67 @@ class ManualEntryDialog(QDialog):
         return self.kind.currentData(), self.sensor.value(), _parse(self.ref), _parse(self.meas)
 
 
+class ClearPointsDialog(QDialog):
+    """Which stored points of one quantity to clear. Only stored ones can be ticked."""
+
+    def __init__(self, q: P.Quantity, parent=None):
+        super().__init__(parent)
+        self.q = q
+        self.setWindowTitle(f"Clear stored {q.name} points")
+        lay = QVBoxLayout(self)
+        self.boxes: dict[tuple, QCheckBox] = {}          # ("zero", sensor) ... ("diff", None)
+        for s in q.sensors:
+            for kind in ("zero", "span"):
+                if kind == "zero" or q.has_span:
+                    ref, read = s.points.get(f"ref_{kind}"), s.points.get(f"sen_{kind}")
+                    self._add((kind, s.sensor), f"Sensor {s.sensor} {kind}",
+                              f"reference {_fmt(ref)}, sensor read {_fmt(read)} {q.unit}",
+                              ref is not None or read is not None)
+        if q.has_diff:
+            # One measurement of both sensors, so never cleared for one of them only
+            def pair(key):
+                return " / ".join(_fmt(s.points.get(key)) or "–" for s in q.sensors)
+            self._add(("diff", None), "Differential, both sensors",
+                      f"low {pair('ref_diff')}, high {pair('sen_diff')} {q.unit}",
+                      any(s.points.get(k) is not None for s in q.sensors
+                          for k in ("ref_diff", "sen_diff")))
+        for b in self.boxes.values():
+            lay.addWidget(b)
+        note = QLabel(
+            ("A sensor without its own zero and span follows the other sensor through the "
+             "differential points, so calibrating one changes both. Clear the differential to "
+             "make them independent.\n\n" if q.has_diff else "")
+            + "A sensor with no points left shows its raw value. Nothing is final until "
+              "Save & close; Discard brings the stored points back.")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
+        self.clear_btn = buttons.addButton("Clear", QDialogButtonBox.AcceptRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+        self._changed()
+
+    def _add(self, key: tuple, title: str, values: str, stored: bool):
+        box = QCheckBox(f"{title}: {values}" if stored else f"{title}: nothing stored")
+        box.setEnabled(stored)
+        box.toggled.connect(self._changed)
+        self.boxes[key] = box
+
+    def _changed(self):
+        self.clear_btn.setEnabled(bool(self.chosen()))
+
+    def chosen(self) -> list[tuple]:
+        return [k for k, b in self.boxes.items() if b.isChecked()]
+
+    def names(self) -> list[str]:
+        """The stored names of the ticked points, as calput takes them."""
+        return [f"{part}_{self.q.name}_{s.sensor}_{kind}"
+                for kind, sensor in self.chosen() for s in self.q.sensors
+                if sensor in (None, s.sensor) for part in ("ref", "sen")
+                if s.points.get(f"{part}_{kind}") is not None]
+
+
 class MainWindow(QMainWindow):
     AVG_TIP = ("How long each calibration step measures and averages, one reading a second. "
                "Stored on the logger, so it also applies to steps started from its web page "
@@ -162,6 +223,8 @@ class MainWindow(QMainWindow):
         # Backup and restore
         self.backup_pending = False        # write a backup file from the next @cal
         self.restore: Optional[dict] = None
+        # Points being cleared one value at a time: names to go, the one sent, when
+        self.clearing: Optional[dict] = None
 
         self._build()
         self._refresh_ports()
@@ -292,7 +355,10 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.high_btn, 2, 3)
         self.manual_btn = QPushButton("Enter values by hand…")
         self.manual_btn.clicked.connect(self._manual_entry)
-        grid.addWidget(self.manual_btn, 3, 0, 1, 4)
+        grid.addWidget(self.manual_btn, 3, 0, 1, 2)
+        self.clear_btn = QPushButton("Clear stored points…")
+        self.clear_btn.clicked.connect(self._clear_points)
+        grid.addWidget(self.clear_btn, 3, 2, 1, 2)
         self.progress = QProgressBar()
         self.progress.setRange(0, P.AVG_DEFAULT_S)
         self.progress.setFormat("measuring %v / %m")
@@ -476,6 +542,7 @@ class MainWindow(QMainWindow):
         self._log(f"# {msg}")
         if self.saving and not up:
             self._save_failed("The connection was lost before the logger confirmed the save.")
+        self.clearing = None
         if up:
             self.saved_note = ""
             # The logger keeps step times since its power-on, and a USB
@@ -909,6 +976,9 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Restore running",
                                     "A restore is still running. Wait until it is finished.")
             return False
+        if self.clearing:                  # takes a moment
+            self.statusBar().showMessage("Still clearing points - try again in a moment", 5000)
+            return False
         measuring = bool(self.pending_step or (self.live and self.live.running))
         state = self.live or self.snap
         pending = state.pending if state and state.open else 0
@@ -1038,6 +1108,13 @@ class MainWindow(QMainWindow):
         self._send(P.CMD_CAL)
 
     def _on_put(self, p: dict):
+        if self.clearing:
+            if p.get("name") == self.clearing["expect"]:
+                if p.get("ok"):
+                    self._clear_next()
+                else:
+                    self._clear_failed(f"the logger has no value called {p.get('name')}")
+            return
         r = self.restore
         if not r or r["phase"] != "putting" or p.get("name") != r["expect"]:
             return
@@ -1164,6 +1241,50 @@ class MainWindow(QMainWindow):
             return
         self._send(P.cmd_set(kind, q.name, sensor, ref, meas))
 
+    def _clear_points(self):
+        q = self._q()
+        if not q:
+            return
+        d = ClearPointsDialog(q, self)
+        if d.exec() != QDialog.Accepted:
+            return
+        self._start_clearing(q, d.chosen(), d.names())
+
+    def _start_clearing(self, q: P.Quantity, chosen: list[tuple], names: list[str]):
+        # The dialog may have been open while the session ended or the link dropped
+        if not names or not (self.link.connected and self.live and self.live.open):
+            return
+        for kind, sensor in chosen:
+            if kind == "zero":
+                self.zero_time.pop((q.name, sensor), None)
+            elif kind == "diff":
+                self.diff_low_time.pop(q.name, None)
+        # One at a time, each acknowledged by @put, like a restore
+        self.clearing = {"queue": list(names), "expect": None, "t": 0.0,
+                         "text": f"{q.name}: {len(chosen)} point(s) cleared"}
+        self._clear_next()
+        self._set_enabled()
+
+    def _clear_next(self):
+        c = self.clearing
+        if c["queue"]:
+            c["expect"], c["t"] = c["queue"].pop(0), time.time()
+            self._send(P.cmd_put(c["expect"], None))
+            return
+        self.clearing = None
+        self.statusBar().showMessage(f"{c['text']}. Press Save & close to keep this.", 20000)
+        self.link.send(P.CMD_CAL)
+        self._set_enabled()
+
+    def _clear_failed(self, why: str):
+        self.clearing = None
+        self.link.send(P.CMD_CAL)
+        self._set_enabled()
+        QMessageBox.warning(self, "Not cleared",
+                            f"Not every point was cleared: {why}.\n\nNothing is saved yet. The "
+                            "Coefficients tab shows what is left; try again, or press Discard to "
+                            "go back to the stored points.")
+
     def _choose_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Where to save calibration files",
                                                   str(self.store.folder))
@@ -1192,6 +1313,8 @@ class MainWindow(QMainWindow):
                 and now - self.last_live >= LIVE_EVERY_S - 0.25):
             self.last_live = now
             self.link.send(P.CMD_LIVE)
+        if self.clearing and time.time() - self.clearing["t"] > PUT_TIMEOUT_S:
+            self._clear_failed(f"no answer for {self.clearing['expect']}")
         if (self.restore and self.restore["phase"] == "putting"
                 and time.time() - self.restore["t"] > PUT_TIMEOUT_S):
             self._abort_restore(f"no answer for {self.restore['expect']}")
@@ -1240,6 +1363,12 @@ class MainWindow(QMainWindow):
                 hints.append("Differential high: allowed, uses the low point stored earlier.")
             else:
                 hints.append("Differential: set the low point first.")
+        if self._flag_scheme() >= 2 and len(q.sensors) == 2:
+            for s, other in (q.sensors, q.sensors[::-1]):
+                if s.flag in (5, 6):
+                    hints.append(f"Sensor {s.sensor} follows sensor {other.sensor} through the "
+                                 f"differential points: calibrating sensor {other.sensor} changes "
+                                 "both. Clear the differential to separate them.")
         if not q.has_span:
             hints.append(f"{q.name} is offset-only: enter a reference reading and press Set offset.")
         self.hint_lbl.setText("\n".join(hints))
@@ -1251,7 +1380,8 @@ class MainWindow(QMainWindow):
         ready = linked and self.clock_ok
         open_ = bool(self.live and self.live.open)
         busy = (bool(self.pending_step) or bool(self.live and self.live.running)
-                or self.restore is not None or self.saving is not None)
+                or self.restore is not None or self.saving is not None
+                or self.clearing is not None)
         q = self._q()
         self.clock_btn.setEnabled(self.link.connected and not busy
                                   and self.phase not in ("ask", "settime", "info2"))
@@ -1267,6 +1397,9 @@ class MainWindow(QMainWindow):
         self.high_btn.setEnabled(steps and bool(q and q.has_diff) and low_done)
         self.high_btn.setToolTip("" if low_done else "Do the low point first")
         self.manual_btn.setEnabled(ready and open_ and not busy)
+        self.clear_btn.setEnabled(steps)
+        self.clear_btn.setToolTip("Remove a stored zero, span or differential of this quantity"
+                                  if open_ else "Start a session first")
         # A logger setting, not a calibration value: no session needed, but not
         # while a step is measuring (the logger refuses then).
         self.avg_spin.setEnabled(linked and self.avg_supported and not busy)

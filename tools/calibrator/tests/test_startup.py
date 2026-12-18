@@ -595,3 +595,81 @@ def test_diff_high_works_on_a_stored_low_point(win, asked):
     asked["answer"] = ui.QMessageBox.Yes
     win._do_diff("high")
     assert len(_steps(win)) == 1
+
+
+# ------------------------------------------------------- clearing stored points --
+H2O_AS_STORED = {"open": True, "q": [
+    {"name": "h2o", "unit": "mmol/mol", "zu": "mmol/mol", "su": "°C dew point",
+     "modes": ["zero", "span", "diff"], "n": 2, "s": [
+         {"flag": 2, "ref_zero": 0.0, "sen_zero": 0.87, "ref_span": 24.0, "sen_span": 20.0,
+          "ref_diff": 7.5},
+         {"flag": 5, "ref_zero": 0.0, "sen_zero": 0.0, "ref_diff": 10.5}]}]}
+
+
+@pytest.fixture
+def stored(win):
+    _ready_with_h2o(win)
+    win.info = P.LoggerInfo.from_payload({"dev": "yeda1", "mac": "AA", "flags": 2})
+    win._on_cal(P.CalSnapshot.from_payload(H2O_AS_STORED))
+    win._set_enabled()
+    win.link.sent.clear()
+    return win
+
+
+def _clear(win, *keys):
+    d = ui.ClearPointsDialog(win._q(), win)
+    for k in keys:
+        d.boxes[k].setChecked(True)
+    win._start_clearing(win._q(), d.chosen(), d.names())
+    return d
+
+
+def _ack(win, ok=True):
+    name = win.link.sent[-1].split("/")[1]
+    win._on_put({"name": name, "ok": ok})
+
+
+def test_clear_dialog_offers_only_stored_points(stored):
+    d = ui.ClearPointsDialog(stored._q(), stored)
+    assert {k for k, b in d.boxes.items() if b.isEnabled()} == {
+        ("zero", 0), ("span", 0), ("zero", 1), ("diff", None)}
+    assert not d.clear_btn.isEnabled()
+    d.boxes[("zero", 1)].setChecked(True)
+    assert d.clear_btn.isEnabled()
+    assert d.names() == ["ref_h2o_1_zero", "sen_h2o_1_zero"]
+
+
+def test_clearing_the_differential_takes_both_sensors_one_by_one(stored):
+    stored.diff_low_time["h2o"] = time.time()
+    _clear(stored, ("diff", None))
+    assert stored.link.sent == ["calput/ref_h2o_0_diff/nan"]      # waits for the answer
+    assert not stored.stop_btn.isEnabled() and not stored.clear_btn.isEnabled()
+    _ack(stored)
+    assert stored.link.sent[-1] == "calput/ref_h2o_1_diff/nan"
+    _ack(stored)
+    assert stored.link.sent[-1] == P.CMD_CAL and stored.clearing is None
+    assert "h2o" not in stored.diff_low_time
+    assert stored.stop_btn.isEnabled()
+    assert P.CMD_STOP not in stored.link.sent                     # saving is the user's step
+
+
+def test_unanswered_clearing_is_reported(stored, warned, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(ui.time, "time", lambda: now[0])
+    _clear(stored, ("zero", 1))
+    now[0] += ui.PUT_TIMEOUT_S + 1
+    stored._tick()
+    assert [t for t, _ in warned] == ["Not cleared"] and stored.clearing is None
+
+
+def test_clearing_needs_an_open_session(stored):
+    stored._on_live(P.Live.from_payload({"open": False, "q": "h2o", "v": []}))
+    assert not stored.clear_btn.isEnabled()
+    _clear(stored, ("diff", None))
+    assert stored.link.sent == []
+
+
+def test_following_sensor_is_explained(stored):
+    stored._update_hints()
+    assert "Sensor 1 follows sensor 0" in stored.hint_lbl.text()
+    assert "Sensor 0 follows" not in stored.hint_lbl.text()

@@ -157,6 +157,14 @@ stored low point, so a single point can be redone on its own. The wait of at lea
 10 seconds after a zero or low point stays. YedaCalibrator asks first when the
 point it builds on is over 2 hours old or from before it connected.
 
+### Stored calibration points can be cleared in YedaCalibrator
+
+**Clear stored points…** removes chosen zeros, spans or the differential of a
+quantity. Until now that took `calput/<name>/nan` in the Console. It is mainly for
+old differential points: a sensor without its own zero and span follows the other
+one through them, so calibrating one changes both. The app now says so when that
+is the case. No new firmware is needed.
+
 ### A calibration counts as saved only when it is
 
 The steps of a calibration session are in memory until `cal_stop` writes them to

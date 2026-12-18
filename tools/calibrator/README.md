@@ -225,16 +225,19 @@ says so. The logger's own copy is not affected.
 
 ## Clearing stored points
 
-There is no button for it yet. In an open session, type one line per point in
-the **Console** tab, then *Save & close*. The names are
-`<ref|sen>_<quantity>_<sensor>_<zero|span|diff>`; a zero point is two values:
+If calibrating one sensor also changes the other, there are differential points
+stored: a sensor without its own zero **and** span follows the other sensor
+through them. The app says so below the steps. To separate the two, clear the
+differential:
 
-```
-calput/ref_h2o_1_zero/nan
-calput/sen_h2o_1_zero/nan
-```
+1. **Start session** and pick the quantity.
+2. **Clear stored points…** lists the zero and span of each sensor and the
+   differential, with their values. Tick what should go, then **Clear**. The
+   differential is one measurement of both sensors, so it is cleared for both.
+3. **Save & close**. Until then *Discard* brings the points back.
 
-The Coefficients tab shows what is stored, and `show_cal` prints it.
+A sensor with no points left shows its raw value. *Back up coefficients* first if
+you may want the old points again. The Coefficients tab shows what is stored.
 
 ## Back up and restore
 
