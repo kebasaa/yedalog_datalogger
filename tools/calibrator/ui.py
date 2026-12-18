@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -19,14 +20,21 @@ from PySide6.QtWidgets import (
 
 import backup as B
 import protocol as P
-from link import Link, list_ports
+from link import HOTSPOT_IP, WIFI_TARGET, Link, describe, is_wifi, list_ports
+
+WIFI_TIP = ("For a logger with an ESP32-S3, with this PC on the logger's WiFi hotspot: "
+            "press the logger's WiFi button, then join its network from this computer. "
+            "Everything works as over USB, a little slower.")
 from plot import LivePlot
 from store import Store, iso
 
-POLL_MS = 1000
+POLL_MS = 1000               # the window's own tick: plot, timeouts, port scan
+LIVE_EVERY_S = 2.0           # calstat/all reads every sensor (~0.3 s busy on the logger)
 STEP_TIMEOUT_S = 25          # a step takes ~11 s; give up waiting after this
 CLOCK_TOLERANCE_S = 2
 MESSAGE_WINDOW_S = 3.0       # plain console lines this soon after a command go to the status bar
+SAVE_RESEND_S = 4.0          # no confirmation of a save yet: ask for the state once more
+SAVE_TIMEOUT_S = 12.0        # then say it is not saved (over WiFi one request can take 4 s)
 PUT_TIMEOUT_S = 5.0          # a restore gives up if one value is not acknowledged in this time
 INFO_RESEND_S = 2.0          # ask calinfo again once: USB CDC can drop the first line after enumerating
 INFO_TIMEOUT_S = 6.0         # then explain why nothing happens
@@ -107,6 +115,10 @@ class ManualEntryDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
+    AVG_TIP = ("How long each calibration step measures and averages, one reading a second. "
+               "Stored on the logger, so it also applies to steps started from its web page "
+               "or console. Longer smooths out noise; the gas must stay stable throughout.")
+
     def __init__(self, settings: QSettings):
         super().__init__()
         self.settings = settings
@@ -133,10 +145,17 @@ class MainWindow(QMainWindow):
         # Serial ports seen at the last scan, and when it ran
         self.port_devs: tuple = ()
         self.last_scan = 0.0
+        self.last_live = 0.0               # when calstat/all was last sent
+        self.avg_s = P.AVG_DEFAULT_S       # seconds a step averages, as the logger reports it
+        self.avg_supported = False         # its firmware has calavg
         # Session and step bookkeeping
         self.session_id = ""
         self.snapshot_event = ""           # "save" | "export" when the next @cal is to be written
         self.pending_step: Optional[dict] = None
+        # A save the logger has not confirmed yet: when it was sent, whether the
+        # state was asked for again, and what follows ("close", "disconnect", "")
+        self.saving: Optional[dict] = None
+        self.saved_note = ""               # "Saved on the logger at 14:03."
         self.zero_time: dict[tuple, float] = {}
         self.diff_low_time: dict[str, float] = {}
         self.message_until = 0.0
@@ -202,7 +221,7 @@ class MainWindow(QMainWindow):
         self.stop_btn = QPushButton("Save && close")
         self.discard_btn = QPushButton("Discard")
         self.start_btn.clicked.connect(self._start_session)
-        self.stop_btn.clicked.connect(self._save_session)
+        self.stop_btn.clicked.connect(lambda: self._save_session())
         self.discard_btn.clicked.connect(self._discard_session)
         for b in (self.start_btn, self.stop_btn, self.discard_btn):
             row.addWidget(b)
@@ -229,7 +248,24 @@ class MainWindow(QMainWindow):
 
         # --- steps
         g = QGroupBox("Calibration steps")
-        grid = QGridLayout(g)
+        box = QVBoxLayout(g)
+        # How long each step averages: a setting on the logger (calavg), shown
+        # as the logger reports it and changed there when edited here.
+        row = QHBoxLayout()
+        self.avg_spin = QSpinBox()
+        self.avg_spin.setRange(P.AVG_MIN_S, P.AVG_MAX_S)
+        self.avg_spin.setValue(P.AVG_DEFAULT_S)
+        self.avg_spin.setSuffix(" s")
+        self.avg_spin.setKeyboardTracking(False)      # act on Enter / arrows, not every digit
+        self.avg_spin.setToolTip(self.AVG_TIP)
+        self.avg_spin.valueChanged.connect(self._avg_changed)
+        self.avg_lbl = QLabel("Each step averages")
+        row.addWidget(self.avg_lbl)
+        row.addWidget(self.avg_spin)
+        row.addStretch(1)
+        box.addLayout(row)
+        grid = QGridLayout()
+        box.addLayout(grid)
         self.zero_ref = _num_edit("0")
         self.zero_unit = QLabel("")
         self.zero_btn = QPushButton("Calibrate zero")
@@ -258,8 +294,8 @@ class MainWindow(QMainWindow):
         self.manual_btn.clicked.connect(self._manual_entry)
         grid.addWidget(self.manual_btn, 3, 0, 1, 4)
         self.progress = QProgressBar()
-        self.progress.setRange(0, 10)
-        self.progress.setFormat("measuring %v / 10")
+        self.progress.setRange(0, P.AVG_DEFAULT_S)
+        self.progress.setFormat("measuring %v / %m")
         self.progress.setVisible(False)
         grid.addWidget(self.progress, 4, 0, 1, 4)
         self.hint_lbl = QLabel("")
@@ -331,6 +367,7 @@ class MainWindow(QMainWindow):
             c.toggled.connect(lambda _=None: self.plot.set_visible(self.raw_chk.isChecked(),
                                                                    self.cal_chk.isChecked()))
         clear = QPushButton("Clear")
+        clear.setToolTip("Forget what was recorded for the shown quantity")
         clear.clicked.connect(lambda: self.plot.clear_data())
         for w in (self.window_box, self.follow_chk, self.raw_chk, self.cal_chk, clear):
             opts.addWidget(w)
@@ -392,10 +429,13 @@ class MainWindow(QMainWindow):
         self.port_box.clear()
         for dev, desc, _ in ports:
             self.port_box.addItem(f"{dev} - {desc}", dev)
+        # Always offered: the logger's own hotspot, for a PC that has joined it.
+        self.port_box.addItem(f"WiFi - the logger's hotspot ({HOTSPOT_IP})", WIFI_TARGET)
+        self.port_box.setItemData(self.port_box.count() - 1, WIFI_TIP, Qt.ToolTipRole)
         loggers = [dev for dev, _, logger in ports if logger]
         new_loggers = [dev for dev in loggers if dev not in before]
         pick = (new_loggers[0] if auto and new_loggers
-                else current if current in devs
+                else current if current in devs or current == WIFI_TARGET
                 else loggers[0] if loggers else None)
         i = self.port_box.findData(pick)
         if i >= 0:
@@ -404,19 +444,14 @@ class MainWindow(QMainWindow):
             if loggers:
                 self.statusBar().showMessage("Choose the logger's port and press Connect")
             else:
-                self.statusBar().showMessage("No logger found - plug it in via USB "
-                                             "(the port list updates by itself)")
+                self.statusBar().showMessage("No logger found on USB - plug it in (the port "
+                                             "list updates by itself), or join its WiFi "
+                                             "hotspot and choose WiFi")
 
     def _toggle_connect(self):
         if self.link._worker:
-            self.link.close()
-            self.phase = ""
-            self.clock_ok = False
-            self.info_wait = None
-            self.connect_btn.setText("Connect")
-            self.device_lbl.setText("Not connected")
-            self._set_enabled()
-            self._refresh_ports(auto=True)
+            if self._may_leave("disconnect"):
+                self._disconnect()
             return
         port = self.port_box.currentData()
         if not port:
@@ -426,10 +461,27 @@ class MainWindow(QMainWindow):
         self.connect_btn.setText("Disconnect")
         self.link.open(port)
 
+    def _disconnect(self):
+        self.link.close()
+        self.phase = ""
+        self.clock_ok = False
+        self.info_wait = None
+        self.connect_btn.setText("Connect")
+        self.device_lbl.setText("Not connected")
+        self._set_enabled()
+        self._refresh_ports(auto=True)
+
     def _on_link_state(self, up: bool, msg: str):
         self.statusBar().showMessage(msg)
         self._log(f"# {msg}")
+        if self.saving and not up:
+            self._save_failed("The connection was lost before the logger confirmed the save.")
         if up:
+            self.saved_note = ""
+            # The logger keeps step times since its power-on, and a USB
+            # (re)connection may follow a reset: start the timing hints afresh.
+            self.zero_time.clear()
+            self.diff_low_time.clear()
             self.phase = "info1"
             self._ask_info()
         else:
@@ -454,11 +506,18 @@ class MainWindow(QMainWindow):
         if waited > INFO_TIMEOUT_S:
             # Stop waiting, but leave the phase: a late @info still carries on
             self.info_wait = None
-            port = self.port_box.currentData() or "this port"
-            msg = (f"No answer from a logger on {port}. Either this is not the logger's port, "
-                   f"or its firmware is older than the calibrator (it needs {MIN_FIRMWARE} or "
-                   "later: pio run -e esp32s3-devkitc -t upload). The Console tab shows what "
-                   "the port prints, and commands can still be typed there.")
+            target = self.port_box.currentData() or ""
+            port = describe(target) if target else "this port"
+            if is_wifi(target):
+                msg = (f"No answer from the logger on {port}. Its firmware may be older than "
+                       "this connection (calibrating over WiFi needs firmware from December "
+                       "2026 or later); connect over USB instead.")
+            else:
+                msg = (f"No answer from a logger on {port}. Either this is not the logger's "
+                       f"port, or its firmware is older than the calibrator (it needs "
+                       f"{MIN_FIRMWARE} or later: pio run -e esp32s3-devkitc -t upload). The "
+                       "Console tab shows what the port prints, and commands can still be "
+                       "typed there.")
             self.device_lbl.setText(f'<span style="color:#b00020">No answer from a logger on '
                                     f'{port} - see the status bar</span>')
             self.statusBar().showMessage(msg)
@@ -494,6 +553,7 @@ class MainWindow(QMainWindow):
         self.device_lbl.setText(f"<b>{info.dev}</b> · {info.board} · MAC {info.mac} · "
                                 f"firmware {info.ver} · {off_txt} ({info.clock})")
         clock_right = offset is not None and abs(offset) <= CLOCK_TOLERANCE_S
+        self._show_avg(info.avg)
         if self.phase == "info1":
             if clock_right:
                 self._become_ready(True, f"Connected to {info.dev}. Its clock agrees with "
@@ -511,6 +571,41 @@ class MainWindow(QMainWindow):
                     "Calibration is blocked so no record carries a wrong time.\n\n"
                     "Check the PC clock, then press 'Set logger time'.")
         self._set_enabled()
+
+    def _show_avg(self, seconds: Optional[int]):
+        """The averaging period as the logger reports it (None: firmware without calavg)."""
+        self.avg_supported = seconds is not None
+        if seconds is not None:
+            self.avg_s = int(seconds)
+            self.avg_spin.blockSignals(True)            # showing it is not changing it
+            self.avg_spin.setValue(self.avg_s)
+            self.avg_spin.blockSignals(False)
+        else:
+            self.avg_s = P.AVG_DEFAULT_S
+        self.avg_spin.setToolTip(
+            self.AVG_TIP if self.avg_supported else
+            "This logger's firmware always averages 10 s; newer firmware lets you set it here.")
+
+    def _avg_changed(self, seconds: int):
+        """Store a new averaging period on the logger, then read it back."""
+        if not (self.link.connected and self.phase == "ready" and self.avg_supported):
+            return
+        if seconds == self.avg_s:
+            return
+        cmd = P.cmd_avg(seconds)
+        self.link.send(cmd)
+        self._log(f"> {cmd}")
+        self.avg_s = seconds
+        self.statusBar().showMessage(f"Calibration steps now average {seconds} s", 8000)
+        QTimer.singleShot(800, self._ask_info)          # the @info reply confirms it
+
+    def _flag_scheme(self) -> int:
+        """Which meaning the logger's calibration flags have (protocol.FLAG_TEXT)."""
+        return self.info.flags if self.info else 2
+
+    def _step_timeout(self) -> float:
+        """How long to wait for a step's result: its readings (~1.05 s each) plus slack."""
+        return max(STEP_TIMEOUT_S, self.avg_s * 1.1 + 15)
 
     def _offer_clock_set(self, info: P.LoggerInfo, offset: Optional[int]):
         """The logger's clock is off (or it has none): ask before changing it."""
@@ -575,6 +670,8 @@ class MainWindow(QMainWindow):
         first = self.snap is None
         names_changed = first or [q.name for q in snap.quantities] != [q.name for q in self.snap.quantities]
         self.snap = snap
+        if self.live:                      # the newest word on the session, until the next @live
+            self.live = replace(self.live, open=snap.open, pending=snap.pending)
         if names_changed:
             current = self.q_box.currentData() or self.settings.value("quantity", "")
             self.q_box.blockSignals(True)
@@ -591,12 +688,43 @@ class MainWindow(QMainWindow):
             self._write_backup(payload, snap)
         if self.restore and self.restore["phase"] == "verifying" and not snap.open:
             self._finish_restore(snap)
-        if self.snapshot_event and self.info:
-            path = self.store.write_snapshot(snap, self.info, self.session_id, self.snapshot_event)
-            self.statusBar().showMessage(f"Coefficients written to {path}", 15000)
-            if self.snapshot_event in ("save", "restore"):
-                self.session_id = ""
+        # "save" and "restore" are recorded only once the logger has closed the
+        # session, which it does when the values are stored. While it is open,
+        # this is an answer from before the save, or the save failed (_tick tells).
+        closing = self.snapshot_event in ("save", "restore")
+        if self.snapshot_event and self.info and not (closing and snap.open):
+            event, session_id = self.snapshot_event, self.session_id
             self.snapshot_event = ""
+            if closing:
+                self.session_id = ""
+            saving, self.saving = self.saving, None
+            if event == "save":
+                self.saved_note = f"Saved on the logger at {datetime.now():%H:%M}."
+                self.session_lbl.setText(self.saved_note)
+            error = None
+            try:
+                path = self.store.write_snapshot(snap, self.info, session_id, event)
+                self.statusBar().showMessage(
+                    ("Saved on the logger. " if event == "save" else "")
+                    + f"Coefficients written to {path}", 15000)
+            except OSError as e:
+                error = e
+            self._set_enabled()
+            if error:
+                self._warn_file(error, "The logger has saved the calibration, but this PC's "
+                                       "record of it" if event == "save" else "The coefficients")
+            if saving and saving["then"] == "close":
+                self.close()
+            elif saving and saving["then"] == "disconnect":
+                self._disconnect()
+
+    def _warn_file(self, e: OSError, what: str):
+        self._log(f"# could not write: {e}")
+        QMessageBox.warning(
+            self, "File not written",
+            f"{what} could not be written to {self.store.folder}:\n{e}\n\n"
+            "Is the file open in another program, such as Excel? Close it there, then use "
+            "Export coefficients to write them again.")
 
     def _on_live(self, live: P.Live):
         self.live = live
@@ -605,35 +733,54 @@ class MainWindow(QMainWindow):
             self.session_id = "joined-" + iso(time.time())
         if not live.open and not self.snapshot_event:
             self.session_id = ""
-        if live.open:
+        if self.saving:
+            txt = "<b>Saving…</b> Leave the logger switched on."
+        elif live.open:
+            self.saved_note = ""
             txt = f"<b>Open</b> - {live.pending} change(s) not saved yet"
+            if live.pending:
+                txt += ". They are lost if the logger loses power before Save & close."
         else:
-            txt = "No session. Start one to calibrate; nothing is stored until Save & close."
+            txt = f"{self.saved_note} No session. Start one to calibrate; nothing is stored until Save & close."
         if live.running:
             txt += "<br><i>measuring…</i>"
         self.session_lbl.setText(txt)
-        q = self.q_box.currentData()
-        lines = []
-        if live.quantity == q:
-            for r in live.readings:
-                self.plot.add_live(r.sensor, r.raw, r.cal)
-                sd = self.plot.stability(r.sensor)
-                lines.append(f"s{r.sensor}: raw {_fmt(r.raw)}  cal {_fmt(r.cal)} {live.unit}"
-                             f"  [{P.flag_text(r.flag)}]"
-                             + ("" if sd is None else f"  σ10s {sd:.3g}"))
-        self.readout_lbl.setText("\n".join(lines) if lines else "—")
+        # Every quantity goes into its own history, so switching quantity shows
+        # what was recorded all along (with firmware that answers calstat/all).
+        now = time.time()
+        for r in live.readings:
+            self.plot.add_live(r.sensor, r.raw, r.cal, now, quantity=r.quantity, redraw=False)
+        self.plot.refresh()
+        self._update_readout()
         self._set_enabled()
 
+    def _update_readout(self):
+        """The shown quantity's latest readings, from the last @live."""
+        q = self._q()
+        lines = []
+        for r in (self.live.of(q.name) if self.live and q else []):
+            sd = self.plot.stability(r.sensor)
+            lines.append(f"s{r.sensor}: raw {_fmt(r.raw)}  cal {_fmt(r.cal)} {q.unit}"
+                         f"  [{P.flag_text(r.flag, self._flag_scheme())}]"
+                         + ("" if sd is None else f"  σ10s {sd:.3g}"))
+        self.readout_lbl.setText("\n".join(lines) if lines else "—")
+
     def _on_sample(self, s: P.Sample):
-        if s.quantity == self.q_box.currentData():
-            self.plot.add_sample(s.sensor, s.value)
+        self.plot.add_sample(s.sensor, s.value, quantity=s.quantity)
         if self.pending_step:
-            self.progress.setValue(min(10, s.index))
+            total = s.total or self.progress.maximum()
+            if total != self.progress.maximum():
+                self.progress.setRange(0, total)
+            self.progress.setValue(min(total, s.index))
 
     def _on_step(self, st: P.Step):
         q = self.snap.quantity(st.quantity) if self.snap else None
+        file_error = None
         if self.info:
-            self.store.write_step(st, self.info, self.session_id, q.unit if q else "")
+            try:
+                self.store.write_step(st, self.info, self.session_id, q.unit if q else "")
+            except OSError as e:
+                file_error = e
         now = time.time()
         if st.ok and st.kind == "zero" and not st.manual:
             self.zero_time[(st.quantity, st.sensor)] = now
@@ -648,10 +795,28 @@ class MainWindow(QMainWindow):
             # One label per sensor; the region closes on the first result
             self.plot.mark_result(text, st.ok)
         self.statusBar().showMessage(f"{st.quantity} {text}", 20000)
+        first_result = self.pending_step is not None
         self.pending_step = None
         self.progress.setVisible(False)
         self.link.send(P.CMD_CAL)
         self._set_enabled()
+        if first_result and not st.ok:
+            # A rejection changes nothing on the logger, so it must not pass
+            # unnoticed in the status bar. Once per step: a differential step
+            # reports both sensors with the same reason.
+            step = f"{st.kind} {st.point}" if st.point else st.kind
+            QMessageBox.warning(
+                self, "Calibration step rejected",
+                f"{st.quantity} {step} was rejected: {st.err or f'code {st.code}'}.\n\n"
+                "Nothing was changed on the logger.")
+        if file_error:
+            self._log(f"# could not write: {file_error}")
+            if first_result:                # once per step, like the rejection above
+                QMessageBox.warning(
+                    self, "File not written",
+                    f"The step was done on the logger, but could not be added to the step log in "
+                    f"{self.store.folder}:\n{file_error}\n\n"
+                    "Is the file open in another program, such as Excel?")
 
     # ============================================================= actions ==
     def _quantity_changed(self):
@@ -673,6 +838,7 @@ class MainWindow(QMainWindow):
             w.setVisible(q.has_span)
         self.zero_btn.setText("Calibrate zero" if q.has_span else "Set offset")
         self.plot.set_quantity(q.name, q.unit)
+        self._update_readout()
         self._sensor_changed()
 
     def _sensor_changed(self):
@@ -698,10 +864,81 @@ class MainWindow(QMainWindow):
         self.session_id = iso(time.time())
         self._send(P.CMD_START)
 
-    def _save_session(self):
+    def _save_session(self, then: str = ""):
+        """Ask the logger to save. It counts as saved only when an @cal shows the
+        session closed (_on_cal); without one, _tick reports a failure.
+        then: what to do after a confirmed save ("close" or "disconnect")."""
+        self.saving = {"t": time.time(), "resent": False, "then": then or ""}
         self.snapshot_event = "save"
         self._send(P.CMD_STOP)
         self._send(P.CMD_CAL)
+        self.session_lbl.setText("<b>Saving…</b> Leave the logger switched on.")
+        self._set_enabled()
+
+    def _check_save(self):
+        if not self.saving:
+            return
+        waited = time.time() - self.saving["t"]
+        if waited > SAVE_TIMEOUT_S:
+            self._save_failed("The logger did not confirm the save.")
+        elif waited > SAVE_RESEND_S and not self.saving["resent"]:
+            self.saving["resent"] = True
+            self.link.send(P.CMD_CAL)
+
+    def _save_failed(self, why: str):
+        self.saving = None
+        if self.snapshot_event == "save":
+            self.snapshot_event = ""
+        self._set_enabled()
+        QMessageBox.warning(
+            self, "Not saved",
+            f"{why}\n\nThe calibration may not be stored, and unsaved values are lost if the "
+            "logger loses power. Leave it switched on and check the Session box: if it says "
+            "Open, press Save & close again. The Console tab shows what the logger answered.")
+
+    def _may_leave(self, then: str) -> bool:
+        """Whether the window may close ("close") or the link ("disconnect") now.
+        With unsaved values on the logger, ask; if they are to be saved first,
+        this says no and _on_cal carries on once the logger has confirmed it."""
+        if not self.link.connected:
+            return True
+        if self.saving:
+            self.saving["then"] = then
+            return False
+        if self.restore:
+            QMessageBox.information(self, "Restore running",
+                                    "A restore is still running. Wait until it is finished.")
+            return False
+        measuring = bool(self.pending_step or (self.live and self.live.running))
+        state = self.live or self.snap
+        pending = state.pending if state and state.open else 0
+        if not pending and not measuring:
+            return True
+        answer = self._ask_unsaved(pending, measuring)
+        if answer == "save":
+            self._save_session(then)
+        return answer == "leave"
+
+    def _ask_unsaved(self, pending: int, measuring: bool) -> str:
+        """"save", "leave" or "cancel". While a step is measuring, saving is not
+        offered: the session would close before its result is in."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Calibration not saved")
+        box.setText("A calibration step is still measuring." if measuring else
+                    f"{pending} calibration value(s) are not saved on the logger yet.")
+        box.setInformativeText(
+            "Unsaved values are lost if the logger loses power. If you leave the session open, "
+            "keep the logger switched on: it normally saves by itself after 30 minutes without "
+            "a calibration step.")
+        save = None if measuring else box.addButton("Save && close", QMessageBox.AcceptRole)
+        leave = box.addButton("Leave session open", QMessageBox.DestructiveRole)
+        cancel = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(save or cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        return "save" if save and clicked is save else "leave" if clicked is leave else "cancel"
 
     def _discard_session(self):
         n = self.live.pending if self.live else 0
@@ -843,13 +1080,15 @@ class MainWindow(QMainWindow):
 
     def _reset_progress(self):
         self.progress.setVisible(False)
-        self.progress.setRange(0, 10)
-        self.progress.setFormat("measuring %v / 10")
+        self.progress.setRange(0, self.avg_s)
+        self.progress.setFormat("measuring %v / %m")
 
     def _begin_step(self, cmd: str, label: str):
         self._send(cmd)
         self.plot.mark_sent(label)
         self.pending_step = {"t": time.time(), "label": label}
+        self.progress.setFormat("measuring %v / %m")
+        self.progress.setRange(0, self.avg_s)
         self.progress.setValue(0)
         self.progress.setVisible(True)
         self._set_enabled()
@@ -868,12 +1107,49 @@ class MainWindow(QMainWindow):
         if not q or ref is None:
             QMessageBox.information(self, "Span", "Enter the span reference value first.")
             return
+        s = self._s()
+        if self._has_points(q, "zero", s) and not self._confirm_old(
+                q, f"sensor {s}'s stored {q.name} zero", self.zero_time.get((q.name, s))):
+            return
         self._begin_step(P.cmd_span(q.name, self._s(), ref), f"s{self._s()} span {ref:g}")
 
     def _do_diff(self, point: str):
         q = self._q()
-        if q:
-            self._begin_step(P.cmd_diff(q.name, point), f"diff {point}")
+        if not q:
+            return
+        if point == "high" and not self._confirm_old(
+                q, f"the stored {q.name} low point", self.diff_low_time.get(q.name)):
+            return
+        self._begin_step(P.cmd_diff(q.name, point), f"diff {point}")
+
+    @staticmethod
+    def _has_points(q: P.Quantity, kind: str, sensor: Optional[int] = None) -> bool:
+        """Whether the logger holds a zero for this sensor ("zero"), or a
+        differential low point, which is one reading of both sensors ("low")."""
+        if kind == "low":
+            return len(q.sensors) >= 2 and all(s.points.get("ref_diff") is not None
+                                               for s in q.sensors[:2])
+        return any(s.sensor == sensor and s.points.get("ref_zero") is not None
+                   and s.points.get("sen_zero") is not None for s in q.sensors)
+
+    def _confirm_old(self, q: P.Quantity, what: str, done_at: Optional[float]) -> bool:
+        """The logger builds on a stored point however old it is. Ask first when it
+        is old, or from before this connection, so that its age is not known here.
+        Temperature sensors hardly drift and never had a limit: not asked."""
+        if q.name == "temperature":
+            return True
+        age = None if done_at is None else time.time() - done_at
+        if age is not None and age <= P.OLD_POINT_S:
+            return True
+        when = ("was not done since you connected, so its age is not known here" if age is None
+                else f"is {_fmt_offset(int(age))} old")
+        if QMessageBox.question(
+                self, "Use the stored point?",
+                f"This step builds on {what}, which {when}.\n\nIf the sensor has drifted since "
+                "then, the result will be off. Use it anyway?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) != QMessageBox.Yes:
+            return False
+        return self.link.connected and self.phase == "ready"
 
     def _manual_entry(self):
         q = self._q()
@@ -908,7 +1184,13 @@ class MainWindow(QMainWindow):
         if self.link._worker is None and time.time() - self.last_scan >= PORT_SCAN_S:
             self._refresh_ports(auto=True)
         self._check_info_wait()
-        if self.link.connected and self.phase == "ready":
+        # Every other tick: reading every sensor keeps the logger busy for about
+        # 0.3 s, a third of its time at once a second. The 0.25 s slack
+        # absorbs timer jitter, which would otherwise skip to every third tick.
+        now = time.time()
+        if (self.link.connected and self.phase == "ready"
+                and now - self.last_live >= LIVE_EVERY_S - 0.25):
+            self.last_live = now
             self.link.send(P.CMD_LIVE)
         if (self.restore and self.restore["phase"] == "putting"
                 and time.time() - self.restore["t"] > PUT_TIMEOUT_S):
@@ -916,15 +1198,19 @@ class MainWindow(QMainWindow):
         elif (self.restore and self.restore["phase"] == "verifying"
                 and time.time() - self.restore["t"] > STEP_TIMEOUT_S):
             self.restore = None
+            self.snapshot_event = ""
             self._reset_progress()
-            QMessageBox.warning(self, "Restore", "The values were sent and saved, but reading "
-                                "them back timed out. Check the Coefficients tab.")
+            QMessageBox.warning(self, "Restore", "The values were sent, but the logger did not "
+                                "confirm that they are saved. Leave it switched on and check the "
+                                "Session box: if it says Open, press Save & close. Then check "
+                                "the Coefficients tab.")
             self._set_enabled()
-        if self.pending_step and time.time() - self.pending_step["t"] > STEP_TIMEOUT_S:
+        if self.pending_step and time.time() - self.pending_step["t"] > self._step_timeout():
             self.plot.mark_result("no result - see the Console tab", False)
             self.pending_step = None
             self.progress.setVisible(False)
             self._set_enabled()
+        self._check_save()
         self._update_hints()
 
     def _update_hints(self):
@@ -936,32 +1222,24 @@ class MainWindow(QMainWindow):
         hints = []
         if q.has_span:
             t0 = self.zero_time.get((q.name, self._s()))
-            if t0 is None:
-                hints.append("Span: do the zero of this sensor first.")
+            if t0 is not None and now - t0 < P.SPAN_MIN_S:
+                hints.append(f"Span: allowed in {P.SPAN_MIN_S - (now - t0):.0f} s (let the gas settle).")
+            elif t0 is not None:
+                hints.append(f"Span: allowed, zero done {_fmt_offset(int(now - t0))} ago.")
+            elif self._has_points(q, "zero", self._s()):
+                hints.append("Span: allowed, uses the zero stored earlier.")
             else:
-                age = now - t0
-                if age < P.SPAN_MIN_S:
-                    hints.append(f"Span: allowed in {P.SPAN_MIN_S - age:.0f} s (let the gas settle).")
-                elif q.name == "temperature" or age <= P.SPAN_MAX_S:
-                    left = "" if q.name == "temperature" else \
-                        f" for another {int((P.SPAN_MAX_S - age) // 60)} min"
-                    hints.append(f"Span: allowed{left}.")
-                else:
-                    hints.append("Span: the zero is over 2 h old - redo the zero.")
+                hints.append("Span: do the zero of this sensor first.")
         if q.has_diff:
             t0 = self.diff_low_time.get(q.name)
-            if t0 is None:
-                hints.append("Differential: set the low point first.")
+            if t0 is not None and now - t0 < P.DIFF_HIGH_MIN_S:
+                hints.append(f"Differential high: allowed in {P.DIFF_HIGH_MIN_S - (now - t0):.0f} s.")
+            elif t0 is not None:
+                hints.append(f"Differential high: allowed, low point done {_fmt_offset(int(now - t0))} ago.")
+            elif self._has_points(q, "low"):
+                hints.append("Differential high: allowed, uses the low point stored earlier.")
             else:
-                age = now - t0
-                if age < P.DIFF_HIGH_MIN_S:
-                    hints.append(f"Differential high: allowed in {P.DIFF_HIGH_MIN_S - age:.0f} s.")
-                elif age <= P.DIFF_HIGH_MAX_S:
-                    hints.append(f"Differential high: {int(P.DIFF_HIGH_MAX_S - age)} s left "
-                                 "for a full two-point result.")
-                else:
-                    hints.append("Differential high now gives an offset only - redo the low point "
-                                 "for a two-point result.")
+                hints.append("Differential: set the low point first.")
         if not q.has_span:
             hints.append(f"{q.name} is offset-only: enter a reference reading and press Set offset.")
         self.hint_lbl.setText("\n".join(hints))
@@ -973,7 +1251,7 @@ class MainWindow(QMainWindow):
         ready = linked and self.clock_ok
         open_ = bool(self.live and self.live.open)
         busy = (bool(self.pending_step) or bool(self.live and self.live.running)
-                or self.restore is not None)
+                or self.restore is not None or self.saving is not None)
         q = self._q()
         self.clock_btn.setEnabled(self.link.connected and not busy
                                   and self.phase not in ("ask", "settime", "info2"))
@@ -984,8 +1262,14 @@ class MainWindow(QMainWindow):
         self.zero_btn.setEnabled(steps)
         self.span_btn.setEnabled(steps and bool(q and q.has_span))
         self.low_btn.setEnabled(steps and bool(q and q.has_diff))
-        self.high_btn.setEnabled(steps and bool(q and q.has_diff))
+        # The logger refuses a high point without a stored low point
+        low_done = bool(q and (q.name in self.diff_low_time or self._has_points(q, "low")))
+        self.high_btn.setEnabled(steps and bool(q and q.has_diff) and low_done)
+        self.high_btn.setToolTip("" if low_done else "Do the low point first")
         self.manual_btn.setEnabled(ready and open_ and not busy)
+        # A logger setting, not a calibration value: no session needed, but not
+        # while a step is measuring (the logger refuses then).
+        self.avg_spin.setEnabled(linked and self.avg_supported and not busy)
         self.export_btn.setEnabled(linked and not busy)
         self.backup_btn.setEnabled(linked and not busy)
         self.restore_btn.setEnabled(linked and not busy and not open_)
@@ -997,7 +1281,7 @@ class MainWindow(QMainWindow):
         self.table.setRowCount(len(rows))
         for r, (q, s) in enumerate(rows):
             vals = [q.name, q.unit, str(s.sensor), _fmt(s.gain), _fmt(s.offset),
-                    f"{s.flag}: {P.flag_text(s.flag)}"] + [_fmt(s.points.get(k)) for k in P.POINT_KEYS]
+                    f"{s.flag}: {P.flag_text(s.flag, self._flag_scheme())}"] + [_fmt(s.points.get(k)) for k in P.POINT_KEYS]
             for c, v in enumerate(vals):
                 self.table.setItem(r, c, QTableWidgetItem(v))
 
@@ -1005,5 +1289,8 @@ class MainWindow(QMainWindow):
         self.console.appendPlainText(text)
 
     def closeEvent(self, e):
+        if not self._may_leave("close"):
+            e.ignore()
+            return
         self.link.close()
         super().closeEvent(e)

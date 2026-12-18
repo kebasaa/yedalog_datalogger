@@ -59,3 +59,26 @@ def test_foreign_header_goes_to_new_file(tmp_path):
     path = Store(tmp_path).write_step(st, _info(), "sess", "ppm")
     assert path.name != "steps.csv" and path.name.startswith("steps_")
     assert (tmp_path / "steps.csv").read_text(encoding="utf-8").startswith("something,else")
+
+def test_rows_after_a_layout_change_share_one_file(tmp_path):
+    # One new file per change of layout, not one per row.
+    (tmp_path / "steps.csv").write_text("something,else\n1,2\n", encoding="utf-8")
+    st = P.Step.from_payload(P.parse_line(STEP)[1])
+    s = Store(tmp_path)
+    first = s.write_step(st, _info(), "sess", "ppm")
+    older = first.with_name("steps_20200101T000000Z.csv")     # as if written another second
+    first.rename(older)
+    second = s.write_step(st, _info(), "sess", "ppm")
+    assert second == older
+    rows = _rows(older)
+    assert rows[0] == STEP_COLUMNS and len(rows) == 3
+    assert sorted(p.name for p in tmp_path.glob("steps_*.csv")) == [older.name]
+
+
+def test_snapshot_flag_text_follows_the_loggers_scheme(tmp_path):
+    snap = P.CalSnapshot.from_payload(P.parse_line(CAL)[1])
+    info = _info()
+    info.flags = 2
+    path = Store(tmp_path).write_snapshot(snap, info, "s", "save")
+    r = dict(zip(*_rows(path)[:2]))
+    assert r["flag"] == "0" and r["flag_text"] == "raw (uncalibrated)"

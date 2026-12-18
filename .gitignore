@@ -22,9 +22,9 @@ test_analysis/IMPROVEMENTS.md
 
 # tools/calibrator: venv, PyInstaller output, portable settings
 /tools/calibrator/.venv
+/tools/calibrator/.venv-*
 /tools/calibrator/build
 /tools/calibrator/dist
-/tools/calibrator/*.spec
 /tools/calibrator/*.ini
 __pycache__/
 .pytest_cache/

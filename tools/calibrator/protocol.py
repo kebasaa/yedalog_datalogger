@@ -20,7 +20,18 @@ from typing import Optional
 # interleaves output, so it is searched for rather than anchored to the start.
 _AT_LINE = re.compile(r"@(info|cal|live|sample|step|put) (\{.*\})\s*$")
 
+# How a value was calibrated. Firmware that reports "flags": 2 in calinfo uses a
+# bit set: 1 one point (an offset), 2 two points (a line), 4 through the other
+# sensor's diff points. Older firmware used -1..4 (FLAG_TEXT_OLD).
 FLAG_TEXT = {
+    -1: "no reading",
+    0: "raw (uncalibrated)",
+    1: "own zero or span: offset",
+    2: "own zero and span: line",
+    5: "follows the other sensor: one diff point (offset)",
+    6: "follows the other sensor: diff low and high (line)",
+}
+FLAG_TEXT_OLD = {
     -1: "raw (uncalibrated)",
     0: "two-point",
     1: "differential + absolute offset",
@@ -33,16 +44,18 @@ FLAG_TEXT = {
 # offset). Mirrors dl_at_step() in the firmware.
 STEP_OK_CODES = (0, 4)
 
-# Timing rules the firmware enforces (lib/Calibration/Calibration.cpp), used to
-# show hints before a step is rejected.
+# The wait the firmware enforces between a zero and its span, and between a
+# differential low and high point (lib/Calibration/Calibration.cpp), used to show
+# hints before a step is rejected. There is no upper limit; firmware before
+# 18 December 2026 had one (2 h and 10 min) and says so when it rejects a step.
 SPAN_MIN_S = 10
-SPAN_MAX_S = 7200          # not enforced for temperature
 DIFF_HIGH_MIN_S = 10
-DIFF_HIGH_MAX_S = 600      # later than this, only an offset is applied
+OLD_POINT_S = 7200         # the app asks before building on a zero or low point older than this
 
 
-def flag_text(flag: int) -> str:
-    return FLAG_TEXT.get(flag, f"flag {flag}")
+def flag_text(flag: int, scheme: int = 2) -> str:
+    """What a calibration flag means; scheme is LoggerInfo.flags (1: older firmware)."""
+    return (FLAG_TEXT if scheme >= 2 else FLAG_TEXT_OLD).get(flag, f"flag {flag}")
 
 
 def parse_line(line: str) -> Optional[tuple[str, dict]]:
@@ -69,11 +82,14 @@ class LoggerInfo:
     mac: str
     utc: Optional[int]
     clock: str
+    avg: Optional[int] = None         # seconds a step averages; None: firmware without calavg
+    flags: int = 1                    # calibration flag scheme (see FLAG_TEXT); 1: older firmware
 
     @classmethod
     def from_payload(cls, p: dict) -> "LoggerInfo":
         return cls(dev=p.get("dev", ""), ver=p.get("ver", ""), board=p.get("board", ""),
-                   mac=p.get("mac", ""), utc=p.get("utc"), clock=p.get("clock", ""))
+                   mac=p.get("mac", ""), utc=p.get("utc"), clock=p.get("clock", ""),
+                   avg=p.get("avg"), flags=int(p.get("flags", 1)))
 
 
 POINT_KEYS = ("ref_zero", "sen_zero", "ref_span", "sen_span", "ref_diff", "sen_diff")
@@ -141,6 +157,7 @@ class LiveReading:
     raw: Optional[float]
     cal: Optional[float]
     flag: int
+    quantity: Optional[str] = None
 
 
 @dataclass
@@ -148,19 +165,29 @@ class Live:
     open: bool
     pending: int
     running: bool
-    quantity: Optional[str]
+    quantity: Optional[str]           # the logger's selected quantity (cal_select)
     unit: str
     utc: Optional[int]
     readings: list[LiveReading]
+    all: bool = False                 # readings of every quantity (calstat/all)
 
     @classmethod
     def from_payload(cls, p: dict) -> "Live":
+        # calstat/all names the quantity of each reading. Plain calstat, and
+        # firmware that predates "all" (it answers calstat/all like calstat),
+        # gives the selected quantity only.
+        sel = p.get("q")
         return cls(open=bool(p.get("open")), pending=int(p.get("pending", 0)),
-                   running=bool(p.get("running")), quantity=p.get("q"),
+                   running=bool(p.get("running")), quantity=sel,
                    unit=p.get("unit", ""), utc=p.get("utc"),
                    readings=[LiveReading(sensor=int(v.get("s", 0)), raw=v.get("raw"),
-                                         cal=v.get("cal"), flag=int(v.get("flag", -1)))
-                             for v in p.get("v", [])])
+                                         cal=v.get("cal"), flag=int(v.get("flag", -1)),
+                                         quantity=v.get("q", sel))
+                             for v in p.get("v", [])],
+                   all=bool(p.get("all")))
+
+    def of(self, quantity: Optional[str]) -> list[LiveReading]:
+        return [r for r in self.readings if r.quantity == quantity]
 
 
 @dataclass
@@ -176,13 +203,14 @@ class Step:
     err: str
     manual: bool
     utc: Optional[int]
+    readings: Optional[int] = None    # one-second readings averaged (0 by hand; None: older firmware)
 
     @classmethod
     def from_payload(cls, p: dict) -> "Step":
         return cls(kind=p.get("kind", ""), quantity=p.get("q", ""), sensor=int(p.get("s", 0)),
                    point=p.get("point"), ref=p.get("ref"), meas=p.get("meas"),
                    ok=bool(p.get("ok")), code=int(p.get("code", 0)), err=p.get("err", ""),
-                   manual=bool(p.get("manual")), utc=p.get("utc"))
+                   manual=bool(p.get("manual")), utc=p.get("utc"), readings=p.get("n"))
 
 
 @dataclass
@@ -191,11 +219,12 @@ class Sample:
     sensor: int
     index: int
     value: Optional[float]
+    total: Optional[int] = None       # readings in this step (None: older firmware, 10)
 
     @classmethod
     def from_payload(cls, p: dict) -> "Sample":
         return cls(quantity=p.get("q", ""), sensor=int(p.get("s", 0)),
-                   index=int(p.get("i", 0)), value=p.get("v"))
+                   index=int(p.get("i", 0)), value=p.get("v"), total=p.get("n"))
 
 
 # ------------------------------------------------------------------ commands --
@@ -240,6 +269,17 @@ def cmd_put(name: str, value: Optional[float]) -> str:
     return f"calput/{name}/{'nan' if value is None else _num(value)}"
 
 
+AVG_MIN_S, AVG_MAX_S, AVG_DEFAULT_S = 5, 300, 10   # calavg limits, as in the firmware
+
+
+def cmd_avg(seconds: int) -> str:
+    """How long each calibration step averages, one reading a second."""
+    seconds = int(seconds)
+    if not AVG_MIN_S <= seconds <= AVG_MAX_S:
+        raise ValueError(f"averaging takes {AVG_MIN_S}..{AVG_MAX_S} s")
+    return f"calavg/{seconds}"
+
+
 def cmd_set(kind: str, quantity: str, sensor: int, ref: float, measured: float) -> str:
     if kind not in ("zero", "span"):
         raise ValueError("kind must be zero or span")
@@ -248,7 +288,7 @@ def cmd_set(kind: str, quantity: str, sensor: int, ref: float, measured: float) 
 
 CMD_INFO = "calinfo"
 CMD_CAL = "caljson"
-CMD_LIVE = "calstat"
+CMD_LIVE = "calstat/all"      # older firmware ignores "/all" and answers like calstat
 CMD_START = "cal_start"
 CMD_STOP = "cal_stop"
 CMD_DISCARD = "cal_discard"

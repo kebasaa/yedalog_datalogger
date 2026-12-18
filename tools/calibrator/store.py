@@ -3,7 +3,8 @@
 Both files are append-only, so a record is never rewritten. A header is written
 when a file is new or empty. If an existing file has a different header (an older
 version of this app), new rows go to a dated sibling file instead of mixing two
-layouts in one file.
+layouts in one file - the newest sibling with the current header, so it is one
+new file per change of layout, not one per row.
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ CAL_COLUMNS = ["pc_utc", "logger_utc", "event", "logger_mac", "device", "firmwar
 
 STEP_COLUMNS = ["pc_utc", "logger_utc", "logger_mac", "session_id", "kind", "quantity",
                 "sensor", "point", "reference", "ref_unit", "measured", "accepted",
-                "manual", "code", "reason"]
+                "manual", "code", "reason", "readings"]
 
 
 def iso(ts: Optional[float]) -> str:
@@ -43,6 +44,14 @@ def _cell(v) -> str:
     return str(v)
 
 
+def _header(path: Path) -> Optional[list]:
+    """A CSV file's first row, or None when the file is missing or empty."""
+    if not path.exists() or path.stat().st_size == 0:
+        return None
+    with path.open(newline="", encoding="utf-8") as f:
+        return next(csv.reader(f), [])
+
+
 class Store:
     def __init__(self, folder: Path):
         self.folder = Path(folder)
@@ -50,10 +59,14 @@ class Store:
     def _append(self, name: str, columns: list[str], rows: Iterable[dict]) -> Path:
         self.folder.mkdir(parents=True, exist_ok=True)
         path = self.folder / name
-        if path.exists() and path.stat().st_size > 0:
-            with path.open(newline="", encoding="utf-8") as f:
-                header = next(csv.reader(f), [])
-            if header != columns:
+        if _header(path) not in (None, columns):
+            # An older layout: carry on in the newest sibling that has this one,
+            # and start a dated sibling only if none does.
+            same = [p for p in sorted(self.folder.glob(f"{path.stem}_*{path.suffix}"))
+                    if _header(p) == columns]
+            if same:
+                path = same[-1]
+            else:
                 stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
                 path = self.folder / f"{path.stem}_{stamp}{path.suffix}"
         new = not path.exists() or path.stat().st_size == 0
@@ -76,7 +89,7 @@ class Store:
                        "logger_mac": info.mac, "device": info.dev, "firmware": info.ver,
                        "session_id": session_id, "quantity": q.name, "unit": q.unit,
                        "sensor": s.sensor, "gain": s.gain, "offset": s.offset,
-                       "flag": s.flag, "flag_text": flag_text(s.flag)}
+                       "flag": s.flag, "flag_text": flag_text(s.flag, info.flags)}
                 row.update(s.points)
                 rows.append(row)
         return self._append(CAL_FILE, CAL_COLUMNS, rows)
@@ -88,5 +101,6 @@ class Store:
                "session_id": session_id, "kind": step.kind, "quantity": step.quantity,
                "sensor": step.sensor, "point": step.point, "reference": step.ref,
                "ref_unit": ref_unit, "measured": step.meas, "accepted": step.ok,
-               "manual": step.manual, "code": step.code, "reason": step.err}
+               "manual": step.manual, "code": step.code, "reason": step.err,
+               "readings": step.readings}
         return self._append(STEP_FILE, STEP_COLUMNS, [row])

@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
   Build YedaCalibrator, the portable Windows version of the datalogger calibrator.
+  (build.sh builds the macOS and Linux versions.)
 
 .DESCRIPTION
   Creates (or reuses) a virtual environment in .venv, installs the app's
@@ -95,14 +96,9 @@ $ini = Join-Path $here "dist\$name\$name.ini"
 $kept = if (Test-Path $ini) { [IO.File]::ReadAllBytes($ini) } else { $null }
 try {
   Write-Host "Freezing the app"
+  # One folder, no console, the icon: see YedaCalibrator.spec (shared with build.sh)
   Invoke-Checked "PyInstaller" {
-    & $vpy -m PyInstaller --noconfirm --clean --onedir --windowed `
-      --name $name `
-      --specpath build `
-      --collect-submodules pyqtgraph `
-      --exclude-module PyQt5 --exclude-module PyQt6 --exclude-module tkinter `
-      --exclude-module pyqtgraph.opengl `
-      calibrator.py
+    & $vpy -m PyInstaller --noconfirm --clean (Join-Path $here "$name.spec")
   }
 
   if (-not $Version) { $Version = (& git -C $here describe --tags --always 2>$null) }
